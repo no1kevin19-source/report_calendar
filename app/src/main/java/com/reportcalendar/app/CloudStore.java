@@ -51,11 +51,16 @@ final class CloudStore {
             return null;
         });
     }
-    static AccountDeletionFlow.Backend deletionBackend(FirebaseUser user) {
+    static AccountDeletionFlow.Backend deletionBackend(FirebaseUser user, Map<String,String> confirmed) {
         FirebaseApp app = FirebaseApp.getInstance();
         FirebaseFirestore db = FirebaseFirestore.getInstance(app);
         DocumentReference ref = db.collection("users").document(user.getUid());
         return new AccountDeletionFlow.Backend() {
+            public void cleanup(AccountDeletionFlow.Reply reply) {
+                new AccountCleanup(app.getApplicationContext(), user.getUid(), confirmed).run()
+                    .addOnCompleteListener(task -> reply.done(task.isSuccessful()
+                        ? AccountDeletionFlow.Result.OK : AccountDeletionFlow.Result.UNKNOWN));
+            }
             public void removeProfile(AccountDeletionFlow.Reply reply) {
                 List<Task<Void>> pending;
                 synchronized (CloudStore.class) {
@@ -64,11 +69,13 @@ final class CloudStore {
                 }
                 // Drain already-dispatched profile writes before deleting the document.
                 Tasks.whenAllComplete(pending).continueWithTask(ignored -> db.<Void>runTransaction(tx -> {
+                    GroupStore.identity(user.getUid());
                     tx.get(ref); tx.delete(ref); return null;
                 })).addOnCompleteListener(task -> reply.done(task.isSuccessful()
                     ? AccountDeletionFlow.Result.OK : AccountDeletionFlow.Result.UNKNOWN));
             }
             public void removeIdentity(AccountDeletionFlow.Reply reply) {
+                if (!user.getUid().equals(GroupStore.uid())) { reply.done(AccountDeletionFlow.Result.UNKNOWN); return; }
                 user.delete().addOnCompleteListener(task -> reply.done(task.isSuccessful()
                     ? AccountDeletionFlow.Result.OK : classify(task.getException(), true)));
             }
@@ -77,6 +84,7 @@ final class CloudStore {
                     ? AccountDeletionFlow.Result.OK : classify(task.getException(), false)));
             }
             public void restoreProfile(AccountDeletionFlow.Reply reply) {
+                if (!user.isEmailVerified()) { reply.done(AccountDeletionFlow.Result.OK); return; }
                 writeProfile(app, user, true).addOnCompleteListener(task -> reply.done(task.isSuccessful()
                     ? AccountDeletionFlow.Result.OK : AccountDeletionFlow.Result.UNKNOWN));
             }

@@ -1,25 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="account_accent">#6851B5</color>
-    <color name="account_soft">#F1EDFC</color>
-    <color name="account_blue">#285DE5</color>
-    <color name="account_muted">#666674</color>
-    <color name="app_background">#F7F5FA</color>
+    <color name="account_accent">@color/planner_accent</color>
+    <color name="account_soft">@color/lavender_soft</color>
+    <color name="account_blue">@color/planner_accent</color>
+    <color name="account_muted">@color/text_secondary</color>
+    <color name="app_background">#F6F7FB</color>
     <color name="surface_primary">#FFFFFF</color>
-    <color name="surface_soft">#F1EFF5</color>
-    <color name="lavender">#AEE2FF</color>
-    <color name="lavender_strong">#AAC4FF</color>
-    <color name="lavender_soft">#E3F2FD</color>
-    <color name="butter_yellow">#92EEFF</color>
-    <color name="charcoal">#222326</color>
-    <color name="text_primary">#1D1E22</color>
-    <color name="text_secondary">#1D1E22</color>
-    <color name="outline">#E8E5ED</color>
-    <color name="completed">#C4F7CA</color>
+    <color name="surface_soft">#F2F3F9</color>
+    <color name="lavender">#DFE2FF</color>
+    <color name="lavender_strong">#CBCFFF</color>
+    <color name="lavender_soft">#ECEEFF</color>
+    <color name="butter_yellow">#FFE9AF</color>
+    <color name="charcoal">#252841</color>
+    <color name="text_primary">#191E34</color>
+    <color name="text_secondary">#60677E</color>
+    <color name="outline">#E4E7F1</color>
+    <color name="completed">#DFF5EC</color>
     <color name="danger_soft">#FCE8E7</color>
     <color name="danger">#B42318</color>
     <color name="calendar_saturday">#1E63D6</color>
     <color name="calendar_holiday">#D93025</color>
     <color name="calendar_muted">#A5A2AC</color>
     <color name="holiday_soft">#FDECEC</color>
+    <color name="planner_accent">#5041CC</color>
+    <color name="planner_hero">#4034AA</color>
+    <color name="planner_focus">#C6BFFF</color>
+    <color name="planner_subtle">#E9E7FF</color>
+    <color name="planner_done">#11694C</color>
 </resources>

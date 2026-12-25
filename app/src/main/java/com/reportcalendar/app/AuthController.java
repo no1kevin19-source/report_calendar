@@ -52,7 +52,11 @@ final class AuthController {
                 : "가입이 완료됐는지 확인하지 못했어요. 먼저 로그인해 보세요. 비밀번호가 기억나지 않으면 재설정할 수 있어요.";
             registration.edit().clear().commit();
         }
-        auth.addAuthStateListener(ignored -> publish());
+        auth.addAuthStateListener(ignored -> {
+            GroupReminderJob.configure(context, false);
+            AssignmentSync.get(context).retry();
+            publish();
+        });
     }
     Executor executor() { return command -> main.post(command); }
     void observe(Observer observer) { observers.add(observer); observer.changed(); }
@@ -86,12 +90,12 @@ final class AuthController {
         if (id == 0) return;
         completeSignIn(id, auth.signInWithEmailAndPassword(address, password));
     }
-    Task<AuthResult> signInGuest() {
+    void signInGuest() {
+        if (auth.getCurrentUser() != null) return;
         long id = begin("guest", "");
-        if (id == 0) return Tasks.forException(new IllegalStateException("Authentication in progress"));
-        Task<AuthResult> task = auth.signInAnonymously();
-        task.addOnCompleteListener(done -> finish(id, done.isSuccessful() ? "" : error(done.getException())));
-        return task;
+        if (id == 0) return;
+        auth.signInAnonymously().addOnCompleteListener(done ->
+            finish(id, done.isSuccessful() ? "" : error(done.getException())));
     }
     private void completeSignIn(long id, Task<AuthResult> task) {
         task.addOnCompleteListener(done -> {
@@ -216,6 +220,14 @@ final class AuthController {
         });
     }
 
+    private String confirmedUid;
+    private Map<String,String> confirmedGroups;
+
+    void confirmGroups(String uid, Map<String,String> owned) {
+        if (state.busy) return;
+        confirmedUid = uid;
+        confirmedGroups = new LinkedHashMap<>(owned);
+    }
     long beginGoogle(boolean deleting) {
         long id = begin(deleting ? "delete" : "google", "");
         if (id != 0) progress(id, "picker", deleting ? "삭제할 Google 계정을 선택해 주세요." : "Google 계정을 선택해주세요.");
@@ -253,6 +265,11 @@ final class AuthController {
         if (id != 0) reauthenticateAndDelete(id, user, EmailAuthProvider.getCredential(user.getEmail(), password));
     }
     private void reauthenticateAndDelete(long id, FirebaseUser user, AuthCredential credential) {
+        if (!user.getUid().equals(confirmedUid) || confirmedGroups == null) {
+            finish(id, "그룹 목록을 다시 확인해 주세요."); return;
+        }
+        Map<String,String> owned = confirmedGroups;
+        confirmedGroups = null;
         if (!pendingDeletionUid().isEmpty() && !pendingDeletionUid().equals(user.getUid())) {
             finish(id, "다른 계정의 삭제가 아직 끝나지 않았어요. 그 계정으로 로그인해 먼저 확인해 주세요."); return;
         }
@@ -266,11 +283,11 @@ final class AuthController {
             }
             boolean ambiguous = user.getUid().equals(pendingDeletionUid())
                 && new DeletionJournal(context, user.getUid()).stage() == AccountDeletionFlow.Stage.AUTH_DELETE;
-            deletionFlow(id, user).delete(ambiguous);
+            deletionFlow(id, user, owned).delete(ambiguous);
         });
     }
-    private AccountDeletionFlow deletionFlow(long id, FirebaseUser user) {
-        return new AccountDeletionFlow(CloudStore.deletionBackend(user), new DeletionJournal(context, user.getUid()),
+    private AccountDeletionFlow deletionFlow(long id, FirebaseUser user, Map<String,String> owned) {
+        return new AccountDeletionFlow(CloudStore.deletionBackend(user, owned), new DeletionJournal(context, user.getUid()),
             new AccountDeletionFlow.Listener() {
                 public void progress(String phase, String message) { AuthController.this.progress(id, phase, message); }
                 public void finished(boolean deleted, String message) {
@@ -279,7 +296,7 @@ final class AuthController {
                         if (current != null && user.getUid().equals(current.getUid())) auth.signOut();
                         clearProviderSession();
                     }
-                    finish(id, message);
+                    finish(id, deleted || message.contains("일부 데이터") ? message : message + "\n일부 그룹이나 일정은 이미 삭제됐을 수 있어요.");
                 }
             });
     }
@@ -291,7 +308,7 @@ final class AuthController {
             finish(id, "계정이 삭제됐는지 확인이 필요해요. 해당 계정으로 로그인해 주세요. 로그인할 수 없다면 앱 관리자에게 문의해 주세요."); return;
         }
         DeletionJournal journal = new DeletionJournal(context, user.getUid());
-        deletionFlow(id, user).reconcile(journal.stage());
+        deletionFlow(id, user, null).reconcile(journal.stage());
     }
     void foreground() {
         if (!checkedRecovery && !state.busy && !pendingDeletionUid().isEmpty()) {

@@ -1,0 +1,7 @@
+// Optional: ./gradlew.bat -I qa-ascii-path.gradle :app:testDebugUnitTest
+// Keep Gradle's Windows test worker classpath independent of the checkout's encoding.
+gradle.beforeProject { p ->
+    if (p.path == ':app') {
+        p.layout.buildDirectory.set(new File(System.getenv('TEMP'), 'report-calendar-qa-' + Integer.toHexString(p.rootDir.path.hashCode())))
+    }
+}

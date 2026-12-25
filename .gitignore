@@ -19,3 +19,4 @@ google-services.json
 node_modules/
 qa-*.png
 report_calendar_copyable_code.*
+report_calendar_source.zip

@@ -5,7 +5,8 @@
         <item name="android:statusBarColor">@color/app_background</item>
         <item name="android:navigationBarColor">@color/app_background</item>
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">@color/charcoal</item>
+        <item name="android:colorAccent">@color/planner_accent</item>
+        <item name="android:windowBackground">@color/app_background</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
 

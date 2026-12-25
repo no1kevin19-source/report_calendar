@@ -2,10 +2,11 @@ package com.reportcalendar.app;
 
 /** Ordering and crash-recovery policy, testable without Android or production Firebase. */
 final class AccountDeletionFlow {
-    enum Stage { PROFILE_DELETE, AUTH_DELETE, RESTORE }
+    enum Stage { CLEANUP, PROFILE_DELETE, AUTH_DELETE, RESTORE }
     enum Result { OK, ABSENT, REJECTED, UNKNOWN }
     interface Reply { void done(Result result); }
     interface Backend {
+        void cleanup(Reply reply);
         void removeProfile(Reply reply);
         void removeIdentity(Reply reply);
         void verifyIdentity(Reply reply);
@@ -25,7 +26,18 @@ final class AccountDeletionFlow {
     // Caller reauthenticates the exact user immediately before starting/retrying.
     void delete(boolean priorAmbiguousDelete) {
         // Never downgrade an earlier dispatched delete to a rollback-safe phase.
-        if (!record(priorAmbiguousDelete ? Stage.AUTH_DELETE : Stage.PROFILE_DELETE)) return;
+        if (!record(priorAmbiguousDelete ? Stage.AUTH_DELETE : Stage.CLEANUP)) return;
+        listener.progress("cleanup", "이전 공개 과제와 그룹을 정리하고 있어요.");
+        backend.cleanup(result -> {
+            if (result != Result.OK) {
+                listener.finished(false, "정리가 끝나지 않아 계정 삭제를 멈췄어요. 일부 데이터는 이미 삭제됐을 수 있어요. 연결 후 ‘계정 삭제’에서 다시 본인 확인을 해 주세요.");
+                return;
+            }
+            removeProfile(priorAmbiguousDelete);
+        });
+    }
+    private void removeProfile(boolean priorAmbiguousDelete) {
+        if (!priorAmbiguousDelete && !record(Stage.PROFILE_DELETE)) return;
         listener.progress("profile", "내 정보를 삭제하고 있어요.");
         backend.removeProfile(profile -> {
             if (profile != Result.OK) {
@@ -47,7 +59,9 @@ final class AccountDeletionFlow {
     }
     void reconcile(Stage stage) {
         listener.progress("check", "계정이 삭제됐는지 확인하고 있어요.");
-        if (stage == Stage.AUTH_DELETE) {
+        if (stage == Stage.CLEANUP) {
+            listener.finished(false, "계정 정리가 중단됐어요. 일부 데이터는 이미 삭제됐을 수 있어요. ‘계정 삭제’에서 본인 확인 후 이어서 진행해 주세요.");
+        } else if (stage == Stage.AUTH_DELETE) {
             backend.verifyIdentity(result -> {
                 if (result == Result.ABSENT) complete();
                 else listener.finished(false, result == Result.OK

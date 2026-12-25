@@ -41,21 +41,15 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import com.google.firebase.FirebaseApp;
-import com.google.firebase.Timestamp;
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.FirebaseUser;
-import com.google.firebase.firestore.DocumentSnapshot;
-import com.google.firebase.firestore.FirebaseFirestore;
-import com.google.firebase.firestore.QuerySnapshot;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final int PHOTO_REQUEST_CODE = 4001;
@@ -63,12 +57,11 @@ public class MainActivity extends Activity {
     private static final String KEY_ASSIGNMENTS = "assignments";
     private static final String KEY_REMINDER_DAYS = "reminder_days";
     private static final String KEY_REMINDER_TIME = "reminder_time";
-    private static final String FIRESTORE_ASSIGNMENTS_COLLECTION = "assignments";
     private static final String STATE_TITLE = "state_title";
-    private static final String STATE_SUBJECT_INDEX = "state_subject_index";
     private static final String STATE_CUSTOM_SUBJECT = "state_custom_subject";
     private static final String STATE_PERIOD_INDEX = "state_period_index";
     private static final String STATE_DETAIL = "state_detail";
+    private static final String STATE_INITIAL_DUE = "state_initial_due";
     private static final String STATE_DUE_MILLIS = "state_due_millis";
     private static final String STATE_PHOTOS = "state_photos";
     private static final String STATE_EDITING_ID = "state_editing_id";
@@ -86,7 +79,6 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private FirebaseAuth firebaseAuth;
-    private FirebaseFirestore firestoreDb;
     private ScrollView rootScrollView;
     private LinearLayout content;
     private View dashboardSection;
@@ -96,7 +88,22 @@ public class MainActivity extends Activity {
     private View reminderSection;
     private LinearLayout formBody;
     private LinearLayout reminderBody;
-    private ScrollView weekListScroll;
+    private static final int HOME = 0, MONTH = 1, FORM = 2, GROUP = 3, REMINDERS = 4;
+    private static final int WEEK = 0, UPCOMING = 1, DONE = 2;
+    private int page, returnPage, filter;
+    private LinearLayout bottomBar, formActions, weekStrip, dayAgenda;
+    private LinearLayout undoBar;
+    private TextView undoText;
+    private Button undoButton, reminderSave, reminderOff;
+    private final Runnable hideUndo = () -> undoBar.setVisibility(View.GONE);
+    private final TextView[] quickDates = new TextView[3];
+    private final int[] scrollOffsets = new int[5];
+    private final TextView[] tabs = new TextView[5];
+    private final TextView[] filters = new TextView[3];
+    private TextView dateHeading, nearestBadge, listHeading;
+    private Button accountButton, retryPublication;
+    private ImageButton menuButton;
+    private Object backCallback;
     private LinearLayout weekList;
     private GridLayout calendarGrid;
     private TextView monthTitle;
@@ -105,7 +112,6 @@ public class MainActivity extends Activity {
     private LinearLayout nearestCard;
     private LinearLayout overdueCard;
     private TextView overdueText;
-    private TextView overdueMetaText;
     private TextView brandSubtitle;
     private TextView formHeading;
     private TextView photoCountText;
@@ -116,24 +122,24 @@ public class MainActivity extends Activity {
     private Button reminderMoreButton;
     private EditText titleInput;
     private EditText detailInput;
-    private EditText customSubjectInput;
-    private Spinner subjectSpinner;
+    private EditText subjectInput;
     private Spinner periodSpinner;
-    private Spinner visibilitySpinner;
     private TextView publicationStatus;
     private final Runnable publicationObserver = () -> {
-        if (publicationStatus != null) publicationStatus.setText(AssignmentSync.get(this).status());
+        AssignmentSync sync = AssignmentSync.get(this);
+        boolean pending = sync.hasPendingChanges();
+        publicationStatus.setText(sync.status());
+        publicationStatus.setVisibility(pending ? View.VISIBLE : View.GONE);
+        retryPublication.setVisibility(pending ? View.VISIBLE : View.GONE);
     };
-    private TextView subjectErrorText;
     private TextView periodErrorText;
     private Spinner reminderDaySpinner;
     private Button dueDateButton;
-    private Button formToggleButton;
     private Button formSaveButton;
     private Button formCancelButton;
-    private Button reminderToggleButton;
     private Button reminderTimeButton;
     private Calendar selectedDueDate;
+    private long initialDueMillis;
     private Calendar visibleMonth;
     private Calendar selectedCalendarDay;
     private Assignment editingAssignment;
@@ -148,29 +154,38 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         FirebaseApp.initializeApp(this);
         firebaseAuth = FirebaseAuth.getInstance();
-        firestoreDb = FirebaseFirestore.getInstance();
-        selectedDueDate = startOfToday();
+        resetDueDate(startOfToday());
         visibleMonth = startOfToday();
         visibleMonth.set(Calendar.DAY_OF_MONTH, 1);
         selectedCalendarDay = startOfToday();
         lastTodayMillis = startOfToday().getTimeInMillis();
         getWindow().setStatusBarColor(color(R.color.app_background));
-        getWindow().setNavigationBarColor(color(R.color.app_background));
+        if (!AssignmentSync.get(this).migrate()) {
+            Toast.makeText(this, "과제를 안전하게 불러오지 못했어요. 저장 공간을 확인하고 다시 열어 주세요.", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         loadAssignments();
         buildUi();
         if (savedInstanceState != null) {
             restoreTransientState(savedInstanceState);
+            filter = savedInstanceState.getInt("agenda_filter", WEEK);
+            // Restore the current page before rendering so entering FORM doesn't overwrite its origin.
+            page = savedInstanceState.getInt("planner_page", HOME);
+            returnPage = savedInstanceState.getInt("editor_origin", HOME);
         } else {
-            loadReminderDraftFromSavedSettings();
             updateFormMode();
         }
         refreshUi();
+        showPage(page);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing()) return;
         AuthController.get(this).foreground();
+        updateAccount();
         AssignmentSync.get(this).observe(publicationObserver);
         AssignmentSync.get(this).retry();
         ReminderScheduler.reschedule(this);
@@ -194,12 +209,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
-        outState.putInt("state_visibility", visibilitySpinner.getSelectedItemPosition());
+        outState.putInt("planner_page", page);
+        outState.putInt("editor_origin", returnPage);
+        outState.putInt("agenda_filter", filter);
         outState.putString(STATE_TITLE, titleInput == null ? "" : titleInput.getText().toString());
-        outState.putInt(STATE_SUBJECT_INDEX, subjectSpinner == null ? 0 : subjectSpinner.getSelectedItemPosition());
-        outState.putString(STATE_CUSTOM_SUBJECT, customSubjectInput == null ? "" : customSubjectInput.getText().toString());
+        outState.putString(STATE_CUSTOM_SUBJECT, subjectInput.getText().toString());
         outState.putInt(STATE_PERIOD_INDEX, periodSpinner == null ? 0 : periodSpinner.getSelectedItemPosition());
         outState.putString(STATE_DETAIL, detailInput == null ? "" : detailInput.getText().toString());
+        outState.putLong(STATE_INITIAL_DUE, initialDueMillis);
         outState.putLong(STATE_DUE_MILLIS, selectedDueDate == null ? startOfToday().getTimeInMillis() : selectedDueDate.getTimeInMillis());
         ArrayList<String> photoStrings = new ArrayList<>();
         for (Uri uri : selectedPhotos) {
@@ -215,21 +232,29 @@ public class MainActivity extends Activity {
         outState.putLong(STATE_SELECTED_DAY, selectedCalendarDay == null ? startOfToday().getTimeInMillis() : selectedCalendarDay.getTimeInMillis());
     }
 
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout.LayoutParams flexible() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+    }
+
     private void buildUi() {
+        LinearLayout screen = column();
+        screen.setBackgroundColor(color(R.color.app_background));
+        screen.setFitsSystemWindows(true);
+        getWindow().setNavigationBarColor(android.os.Build.VERSION.SDK_INT >= 27 ? Color.WHITE : color(R.color.charcoal));
+        screen.addView(buildHeader());
         rootScrollView = new ScrollView(this);
         rootScrollView.setFillViewport(true);
-        rootScrollView.setClipToPadding(false);
-        rootScrollView.setBackgroundColor(color(R.color.app_background));
-
-        content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(20), dp(42), dp(20), dp(40));
-        rootScrollView.addView(content, new ScrollView.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
-
-        content.addView(buildHeader());
+        rootScrollView.setVerticalScrollBarEnabled(false);
+        screen.addView(rootScrollView, new LinearLayout.LayoutParams(-1, 0, 1));
+        content = column();
+        content.setPadding(dp(16), dp(12), dp(16), dp(24));
+        rootScrollView.addView(content, new ScrollView.LayoutParams(-1, -2));
         dashboardSection = buildDashboard();
         weekSection = buildWeekPanel();
         calendarSection = buildCalendarPanel();
@@ -240,171 +265,271 @@ public class MainActivity extends Activity {
         content.addView(calendarSection);
         content.addView(formSection);
         content.addView(reminderSection);
-        setContentView(rootScrollView);
+        undoBar = row();
+        undoBar.setGravity(Gravity.CENTER_VERTICAL);
+        undoBar.setPadding(dp(16), 0, dp(6), 0);
+        undoBar.setBackground(roundRect(color(R.color.charcoal), 0, dp(16)));
+        undoBar.setVisibility(View.GONE);
+        undoText = text("", 14, Color.WHITE, Typeface.BOLD);
+        undoText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        undoBar.addView(undoText, flexible());
+        undoButton = compactButton("실행 취소");
+        undoButton.setBackgroundColor(Color.TRANSPARENT);
+        undoButton.setTextColor(color(R.color.butter_yellow));
+        undoBar.addView(undoButton);
+        LinearLayout.LayoutParams undoParams = new LinearLayout.LayoutParams(-1,-2);
+        undoParams.setMargins(dp(12),dp(4),dp(12),dp(8));
+        screen.addView(undoBar, undoParams);
+        screen.addView(formActions);
+        bottomBar = row();
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottomBar.setPadding(dp(6), dp(6), dp(6), dp(8));
+        bottomBar.setBackgroundColor(Color.WHITE);
+        bottomBar.setElevation(dp(5));
+        addTab(HOME, "홈", R.drawable.ic_home_outline, () -> showPage(HOME));
+        addTab(MONTH, "캘린더", R.drawable.ic_event_outline, () -> showPage(MONTH));
+        addTab(FORM, "등록", R.drawable.ic_add_outline, () -> {
+            if (editingAssignmentId != null || hasDraftChanges()) showPage(FORM);
+            else if (page == MONTH) openNewAssignment((Calendar) selectedCalendarDay.clone());
+            else openFormAndScroll();
+        });
+        addTab(GROUP, "그룹", R.drawable.ic_group_outline, () -> startActivity(new Intent(this, GroupActivity.class)));
+        addTab(REMINDERS, "알림", R.drawable.ic_notifications_outline, this::openReminderAndScroll);
+        screen.addView(bottomBar);
+        setContentView(screen);
     }
 
     private View buildHeader() {
         LinearLayout header = row();
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(8), dp(8), dp(8), dp(8));
-        header.setBackground(roundRect(color(R.color.surface_primary), color(R.color.outline), dp(28)));
-        header.setElevation(dp(1));
-        LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        headerParams.bottomMargin = dp(20);
-        header.setLayoutParams(headerParams);
-
-        TextView logo = text("D", 15, color(R.color.text_primary), Typeface.BOLD);
-        logo.setGravity(Gravity.CENTER);
-        logo.setBackground(circle(color(R.color.lavender_strong)));
-        header.addView(logo, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        LinearLayout brandCopy = new LinearLayout(this);
-        brandCopy.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("디데이 캘린더", 18, color(R.color.text_primary), Typeface.BOLD);
-        brandSubtitle = text("이번 주 0개 · 예정 0개", 12, color(R.color.text_secondary), Typeface.NORMAL);
-        brandSubtitle.setPadding(0, dp(3), 0, 0);
-        brandCopy.addView(title);
-        brandCopy.addView(brandSubtitle);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        titleParams.leftMargin = dp(14);
-        header.addView(brandCopy, titleParams);
-
-        Button login = secondaryButton("로그인");
-        login.setContentDescription("로그인 화면 열기");
-        login.setSingleLine(true);
-        login.setPadding(dp(8), dp(4), dp(8), dp(4));
-        login.setMinWidth(dp(48));
-        login.setMinimumWidth(dp(48));
-        login.setBackground(pill(color(R.color.lavender_soft), 0));
-        login.setOnClickListener(view -> startActivity(new Intent(this, AuthActivity.class)));
-        LinearLayout.LayoutParams loginParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        loginParams.leftMargin = dp(8);
-        loginParams.rightMargin = dp(4);
-        header.addView(login, loginParams);
-
-        ImageButton menu = iconImageButton(R.drawable.ic_menu, "메뉴 열기", color(R.color.surface_primary), color(R.color.text_primary));
-        menu.setOnClickListener(view -> showNavigationMenu());
-        header.addView(menu, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
+        header.setPadding(dp(16), dp(6), dp(8), dp(4));
+        ImageView logo = new ImageView(this);
+        logo.setImageDrawable(tintedDrawable(R.drawable.ic_event_available_outline, Color.WHITE));
+        logo.setBackground(roundRect(color(R.color.planner_accent), 0, dp(11)));
+        logo.setPadding(dp(5), dp(5), dp(5), dp(5));
+        header.addView(logo, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        TextView title = text("디데이 캘린더", 17, color(R.color.text_primary), Typeface.BOLD);
+        title.setPadding(dp(8), 0, dp(4), 0);
+        if (getResources().getConfiguration().screenWidthDp < 360 || getResources().getConfiguration().fontScale > 1.2f)
+            header.removeView(logo);
+        header.addView(title, flexible());
+        accountButton = secondaryButton("로그인");
+        accountButton.setTextSize(13);
+        accountButton.setMinWidth(dp(48));
+        accountButton.setMinimumWidth(dp(48));
+        accountButton.setPadding(dp(8), 0, dp(8), 0);
+        accountButton.setTextColor(color(R.color.planner_accent));
+        accountButton.setBackground(pill(color(R.color.lavender_soft),0));
+        PlannerUi.feedback(accountButton);
+        header.addView(accountButton);
+        menuButton = iconImageButton(R.drawable.ic_menu, "메뉴 열기", Color.TRANSPARENT, color(R.color.text_primary));
+        menuButton.setElevation(0);
+        menuButton.setOnClickListener(v -> showNavigationMenu());
+        header.addView(menuButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
         return header;
     }
 
-    private View buildDashboard() {
-        LinearLayout dashboard = new LinearLayout(this);
-        dashboard.setOrientation(LinearLayout.VERTICAL);
-        dashboard.setPadding(0, 0, 0, dp(22));
+    private void updateAccount() {
+        FirebaseUser user = firebaseAuth.getCurrentUser();
+        boolean signedIn = user != null && !user.isAnonymous();
+        accountButton.setText(signedIn ? "내 정보" : user != null ? "게스트" : "로그인");
+        accountButton.setContentDescription(signedIn ? "마이페이지 열기" : user != null ? "게스트 계정 관리" : "로그인 화면 열기");
+        accountButton.setOnClickListener(v -> startActivity(new Intent(this, signedIn ? MyPageActivity.class : AuthActivity.class)));
+    }
 
-        nearestCard = surfaceCard(color(R.color.lavender_soft), 0);
-        nearestCard.setClickable(true);
+    private void addTab(int index, String label, int icon, Runnable action) {
+        TextView tab = text(label, 12, color(R.color.text_secondary), Typeface.BOLD);
+        tab.setGravity(Gravity.CENTER);
+        tab.setMinimumHeight(dp(54));
+        tab.setSingleLine(true);
+        if (android.os.Build.VERSION.SDK_INT >= 26) tab.setAutoSizeTextTypeUniformWithConfiguration(10, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        tab.setPadding(0, dp(4), 0, dp(4));
+        tab.setCompoundDrawablePadding(dp(3));
+        tab.setCompoundDrawablesWithIntrinsicBounds(null, tintedDrawable(icon, Color.WHITE), null, null);
+        tab.setOnClickListener(v -> action.run());
+        tab.setFocusable(true);
+        tabs[index] = tab;
+        LinearLayout.LayoutParams params = flexible();
+        params.setMargins(dp(2), 0, dp(2), 0);
+        bottomBar.addView(tab, params);
+    }
+
+    // Keep the same Views mounted, including the unsaved form and alarm settings.
+    private void showPage(int next) {
+        int previous = page;
+        if (next != previous) scrollOffsets[previous] = rootScrollView.getScrollY();
+        if (next == previous || next == FORM || previous == FORM) scrollOffsets[next] = 0;
+        undoBar.setVisibility(View.GONE);
+        if (next == FORM && page != FORM) returnPage = page;
+        page = next;
+        getSystemService(android.view.inputmethod.InputMethodManager.class)
+            .hideSoftInputFromWindow(rootScrollView.getWindowToken(), 0);
+        rootScrollView.clearFocus();
+        dashboardSection.setVisibility(page == HOME ? View.VISIBLE : View.GONE);
+        weekSection.setVisibility(page == HOME ? View.VISIBLE : View.GONE);
+        calendarSection.setVisibility(page == MONTH ? View.VISIBLE : View.GONE);
+        reminderSection.setVisibility(page == REMINDERS ? View.VISIBLE : View.GONE);
+        formSection.setVisibility(page == FORM ? View.VISIBLE : View.GONE);
+        formActions.setVisibility(page == FORM ? View.VISIBLE : View.GONE);
+        bottomBar.setVisibility(page == FORM ? View.GONE : View.VISIBLE);
+        if (page == FORM) showFormBody();
+        if (page == REMINDERS) reminderBody.setVisibility(View.VISIBLE);
+        boolean draft = editingAssignmentId != null || hasDraftChanges();
+        tabs[FORM].setText(draft ? "이어쓰기" : "등록");
+        tabs[FORM].setContentDescription(draft ? "수행평가 이어쓰기" : "수행평가 등록");
+        for (int i = 0; i < tabs.length; i++) {
+            TextView tab = tabs[i];
+            tab.setSelected(i == page);
+            int ink = i == FORM ? Color.WHITE : color(i == page ? R.color.planner_accent : R.color.text_secondary);
+            tab.setTextColor(ink);
+            tab.getCompoundDrawables()[1].setTint(ink);
+            tab.setBackground(roundRect(i == FORM ? color(R.color.planner_accent)
+                : i == page ? color(R.color.lavender_soft) : Color.TRANSPARENT, 0, dp(18)));
+            PlannerUi.feedback(tab);
+        }
+        rootScrollView.scrollTo(0, 0);
+        if (scrollOffsets[next] > 0) rootScrollView.post(() -> {
+            if (page == next) rootScrollView.scrollTo(0, scrollOffsets[next]);
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 33) updateBackHandler();
+    }
+
+    @android.annotation.TargetApi(33)
+    private void updateBackHandler() {
+        if (page != HOME && backCallback == null) {
+            android.window.OnBackInvokedCallback callback = this::leavePage;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            backCallback = callback;
+        } else if (page == HOME && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) backCallback);
+            backCallback = null;
+        }
+    }
+
+    private void leavePage() {
+        showPage(page == FORM ? returnPage : HOME);
+    }
+
+    @Override public void onBackPressed() {
+        if (page == HOME) super.onBackPressed();
+        else leavePage();
+    }
+
+    private View buildDashboard() {
+        LinearLayout dashboard = column();
+        LinearLayout summary = row();
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout words = column();
+        dateHeading = text("", getResources().getConfiguration().screenWidthDp < 350 ? 22 : 25, color(R.color.text_primary), Typeface.BOLD);
+        words.addView(dateHeading);
+        brandSubtitle = text("", 14, color(R.color.text_secondary), Typeface.NORMAL);
+        brandSubtitle.setPadding(0, dp(5), dp(4), 0);
+        words.addView(brandSubtitle);
+        summary.addView(words, flexible());
+        ImageButton search = iconImageButton(R.drawable.ic_find, "내 수행평가 검색", Color.WHITE, color(R.color.text_primary));
+        search.setOnClickListener(v -> openSearch());
+        summary.addView(search, dp(48), dp(48));
+        summary.setPadding(0,0,0,dp(16));
+        dashboard.addView(summary);
+        weekStrip = row();
+        weekStrip.setPadding(0, 0, 0, dp(14));
+        dashboard.addView(weekStrip);
+
+        nearestCard = surfaceCard(color(R.color.planner_hero), 0);
+        PlannerUi.feedback(nearestCard);
+        nearestCard.setPadding(dp(18), dp(16), dp(16), dp(18));
         nearestCard.setFocusable(true);
-        nearestCard.addView(eyebrow("다가오는 수행평가"));
-        nearestText = text("", 21, color(R.color.text_primary), Typeface.BOLD);
-        nearestCard.addView(nearestText);
-        nearestMetaText = text("", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        nearestMetaText.setPadding(0, dp(8), 0, 0);
+        LinearLayout top = row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        nearestBadge = text("", 12, color(R.color.planner_accent), Typeface.BOLD);
+        nearestBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        nearestBadge.setBackground(pill(Color.WHITE, 0));
+        top.addView(nearestBadge);
+        TextView label = text("다가오는 수행평가", 13, Color.WHITE, Typeface.BOLD);
+        label.setPadding(dp(8), 0, 0, 0);
+        top.addView(label, flexible());
+        LinearLayout hero = row();
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout details = column();
+        details.addView(top);
+        nearestText = text("", 21, Color.WHITE, Typeface.BOLD);
+        nearestText.setPadding(0, dp(14), 0, 0);
+        nearestText.setMaxLines(2);
+        nearestText.setEllipsize(TextUtils.TruncateAt.END);
+        details.addView(nearestText);
+        hero.addView(details, flexible());
+        ImageView illustration = new ImageView(this);
+        illustration.setImageResource(R.drawable.ill_planner);
+        illustration.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int artSize = dp(getResources().getConfiguration().screenWidthDp < 360 ? 58 : 78);
+        if (getResources().getConfiguration().fontScale < 1.2f) hero.addView(illustration, artSize, artSize);
+        nearestCard.addView(hero);
+        nearestMetaText = text("", 14, color(R.color.planner_subtle), Typeface.NORMAL);
+        nearestMetaText.setPadding(0, dp(6), 0, 0);
         nearestCard.addView(nearestMetaText);
         dashboard.addView(nearestCard);
-
-        overdueCard = surfaceCard(color(R.color.danger_soft), 0);
-        overdueCard.setClickable(true);
+        overdueCard = row();
+        overdueCard.setBackground(roundRect(color(R.color.danger_soft), 0, dp(16)));
+        overdueCard.setGravity(Gravity.CENTER_VERTICAL);
+        overdueCard.setMinimumHeight(dp(48));
+        overdueCard.setPadding(dp(16), dp(8), dp(12), dp(8));
+        overdueText = text("", 14, color(R.color.danger), Typeface.BOLD);
+        overdueCard.addView(overdueText, flexible());
+        ImageView link = new ImageView(this);
+        link.setImageDrawable(tintedDrawable(R.drawable.ic_chevron_right, color(R.color.danger)));
+        overdueCard.addView(link);
         overdueCard.setFocusable(true);
-        overdueCard.addView(eyebrow("확인 필요"));
-        overdueText = text("기한 지난 과제 0개", 19, color(R.color.danger), Typeface.BOLD);
-        overdueCard.addView(overdueText);
-        overdueMetaText = text("눌러서 지난 과제를 확인해요.", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        overdueMetaText.setPadding(0, dp(8), 0, 0);
-        overdueCard.addView(overdueMetaText);
-        overdueCard.setVisibility(View.GONE);
+        PlannerUi.feedback(overdueCard);
         dashboard.addView(overdueCard);
-
-        TextView quickTitle = text("빠른 기능", 18, color(R.color.text_primary), Typeface.BOLD);
-        quickTitle.setPadding(0, dp(8), 0, dp(12));
-        dashboard.addView(quickTitle);
-
-        GridLayout quickActions = new GridLayout(this);
-        quickActions.setColumnCount(2);
-        quickActions.setRowCount(2);
-        quickActions.setUseDefaultMargins(false);
-        LinearLayout.LayoutParams quickParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        dashboard.addView(quickActions, quickParams);
-
-        quickActions.addView(
-            quickActionCard(R.drawable.ic_assignment, "수행평가 등록", "새 일정을 추가해요", color(R.color.lavender), color(R.color.text_primary), this::openFormAndScroll),
-            quickActionParams(0, 0)
-        );
-        quickActions.addView(
-            quickActionCard(R.drawable.ic_week, "이번 주", "이번 주 마감 확인", color(R.color.butter_yellow), color(R.color.text_primary), () -> scrollTo(weekSection)),
-            quickActionParams(dp(8), 0)
-        );
-        quickActions.addView(
-            quickActionCard(R.drawable.ic_calendar, "캘린더", "월간 일정 한눈에", color(R.color.charcoal), Color.WHITE, () -> scrollTo(calendarSection)),
-            quickActionParams(0, dp(8))
-        );
-        quickActions.addView(
-            quickActionCard(R.drawable.ic_notifications, "알림 설정", "마감 전에 알려드려요", color(R.color.surface_primary), color(R.color.text_primary), this::openReminderAndScroll),
-            quickActionParams(dp(8), dp(8))
-        );
-
         return dashboard;
     }
 
     private View buildFormPanel() {
         LinearLayout panel = card();
-        panel.addView(eyebrow("일정 관리"));
         LinearLayout head = row();
         head.setGravity(Gravity.CENTER_VERTICAL);
         formHeading = sectionTitle("수행평가 등록");
-        head.addView(formHeading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        formToggleButton = compactButton("열기");
-        head.addView(formToggleButton);
+        head.addView(formHeading, flexible());
+        FrameLayout close = closeButtonTarget("작성 내용 유지하고 닫기", color(R.color.surface_soft), color(R.color.text_primary));
+        close.setOnClickListener(v -> leavePage());
+        head.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
         panel.addView(head);
+        formBody = column();
 
-        formBody = new LinearLayout(this);
-        formBody.setOrientation(LinearLayout.VERTICAL);
-        formBody.setVisibility(View.GONE);
-        formToggleButton.setOnClickListener(view -> {
-            boolean opening = formBody.getVisibility() != View.VISIBLE;
-            formBody.setVisibility(opening ? View.VISIBLE : View.GONE);
-            formToggleButton.setText(opening ? "접기" : "열기");
-        });
-
-        titleInput = editText("과제명");
+        titleInput = editText("예: 과학 실험 보고서");
+        titleInput.setContentDescription("과제명");
+        titleInput.setSingleLine(true);
+        titleInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
         formBody.addView(label("과제명"));
         formBody.addView(titleInput);
 
-        subjectSpinner = spinner(new String[]{"선택", "국어", "영어", "수학", "사회", "과학", "역사", "도덕", "기술가정", "정보", "체육", "음악", "미술", "직접 입력"});
-        formBody.addView(label("과목"));
-        formBody.addView(subjectSpinner);
-        subjectErrorText = errorText("과목을 선택해 주세요");
-        formBody.addView(subjectErrorText);
+        subjectInput = editText("예: 통합과학");
+        subjectInput.setSingleLine(true);
+        subjectInput.setContentDescription("과목");
+        titleInput.setNextFocusForwardId(subjectInput.getId());
+        LinearLayout choices = row();
+        LinearLayout subjectColumn = column();
+        subjectColumn.addView(label("과목"));
+        subjectColumn.addView(subjectInput);
+        choices.addView(subjectColumn, flexible());
+        formBody.addView(choices);
 
-        customSubjectInput = editText("직접 과목 입력");
-        customSubjectInput.setVisibility(View.GONE);
-        formBody.addView(customSubjectInput);
-        subjectSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                customSubjectInput.setVisibility("직접 입력".equals(subjectSpinner.getSelectedItem().toString()) ? View.VISIBLE : View.GONE);
-                subjectErrorText.setVisibility(View.GONE);
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
-        });
-
-        periodSpinner = spinner(new String[]{"선택", "1교시", "2교시", "3교시", "4교시", "5교시", "6교시", "7교시"});
-        formBody.addView(label("교시"));
-        formBody.addView(periodSpinner);
+        periodSpinner = spinner(getResources().getStringArray(R.array.assignment_periods));
+        periodSpinner.setContentDescription("교시");
+        LinearLayout periodColumn = column();
+        periodColumn.addView(label("교시"));
+        periodColumn.addView(periodSpinner);
         periodErrorText = errorText("교시를 선택해 주세요");
-        formBody.addView(periodErrorText);
+        periodColumn.addView(periodErrorText);
+        LinearLayout.LayoutParams periodParams = flexible();
+        periodParams.leftMargin = dp(10);
+        choices.addView(periodColumn, periodParams);
+        if (getResources().getConfiguration().screenWidthDp < 360 || getResources().getConfiguration().fontScale > 1.15f) {
+            choices.setOrientation(LinearLayout.VERTICAL);
+            subjectColumn.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+            periodColumn.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        }
         periodSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -416,28 +541,39 @@ public class MainActivity extends Activity {
             }
         });
 
-        detailInput = editText("세부내용");
-        detailInput.setMinLines(3);
-        detailInput.setMinHeight(dp(112));
-        detailInput.setPadding(dp(16), dp(14), dp(16), dp(14));
-        detailInput.setGravity(Gravity.TOP | Gravity.START);
-        formBody.addView(label("세부내용"));
-        formBody.addView(detailInput);
-
         dueDateButton = secondaryButton("마감일 선택");
         dueDateButton.setOnClickListener(view -> pickDate());
         formBody.addView(label("마감일"));
         formBody.addView(dueDateButton);
+        LinearLayout quick = row();
+        String[] dayLabels = {"오늘", "내일", "일주일 뒤"};
+        for (int i = 0; i < dayLabels.length; i++) {
+            final int offset = i == 2 ? 7 : i;
+            TextView chip = text(dayLabels[i], 14, color(R.color.text_secondary), Typeface.BOLD);
+            chip.setMinimumHeight(dp(48));
+            chip.setGravity(Gravity.CENTER);
+            chip.setFocusable(true);
+            chip.setOnClickListener(v -> {
+                selectedDueDate = startOfToday();
+                selectedDueDate.add(Calendar.DATE, offset);
+                updateDueDate();
+            });
+            quickDates[i] = chip;
+            LinearLayout.LayoutParams params = flexible();
+            params.setMargins(i == 0 ? 0 : dp(6), dp(6), 0, 0);
+            quick.addView(chip, params);
+        }
+        formBody.addView(quick);
 
-        formBody.addView(label("공개 범위"));
-        visibilitySpinner = spinner(new String[]{"비공개 · 내 휴대폰에만 저장", "공개 · 로그인한 모든 사용자에게 보이기"});
-        formBody.addView(visibilitySpinner);
-        TextView sharingHelp = text("공개하면 로그인한 모든 사용자가 과제 내용과 완료 여부를 볼 수 있어요. 사진은 공유되지 않아요.", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        sharingHelp.setPadding(0, dp(8), 0, dp(12));
-        formBody.addView(sharingHelp);
+        detailInput = editText("준비물, 제출 방법 등");
+        detailInput.setContentDescription("세부 내용");
+        detailInput.setMinLines(2);
+        detailInput.setGravity(Gravity.TOP | Gravity.START);
+        formBody.addView(label("세부내용 (선택)"));
+        formBody.addView(detailInput);
         publicationStatus = text("", 13, color(R.color.text_secondary), Typeface.NORMAL);
         formBody.addView(publicationStatus);
-        Button retryPublication = secondaryButton("공개 과제 저장·삭제 다시 시도");
+        retryPublication = secondaryButton("이전 공개 과제 삭제 다시 시도");
         retryPublication.setOnClickListener(view -> AssignmentSync.get(this).retry());
         formBody.addView(retryPublication);
 
@@ -464,18 +600,21 @@ public class MainActivity extends Activity {
         previewParams.bottomMargin = dp(14);
         formBody.addView(photoPreviewScroll, previewParams);
 
-        LinearLayout formActions = row();
+        formActions = row();
+        formActions.setPadding(dp(16), dp(10), dp(16), dp(10));
+        formActions.setBackgroundColor(Color.WHITE);
+        formActions.setElevation(dp(4));
         formSaveButton = primaryButton("등록하기");
         formSaveButton.setOnClickListener(view -> saveAssignmentFromForm());
-        formActions.addView(formSaveButton, new LinearLayout.LayoutParams(0, dp(52), 1));
+        formActions.addView(formSaveButton, flexible());
 
         formCancelButton = secondaryButton("수정 취소");
         formCancelButton.setVisibility(View.GONE);
         formCancelButton.setOnClickListener(view -> cancelFormEditing());
-        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, dp(52), 1);
+        LinearLayout.LayoutParams cancelParams = flexible();
         cancelParams.leftMargin = dp(8);
         formActions.addView(formCancelButton, cancelParams);
-        formBody.addView(formActions);
+
 
         panel.addView(formBody);
 
@@ -483,61 +622,78 @@ public class MainActivity extends Activity {
     }
 
     private View buildWeekPanel() {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(18), dp(18), dp(18), dp(18));
-        panel.setBackground(roundRect(color(R.color.lavender_soft), 0, dp(22)));
-        LinearLayout.LayoutParams panelParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        panelParams.topMargin = dp(16);
-        panelParams.bottomMargin = dp(24);
-        panel.setLayoutParams(panelParams);
-
-        panel.addView(sectionTitle("이번 주 수행평가"));
-        weekListScroll = new ScrollView(this);
-        weekListScroll.setFillViewport(false);
-        weekListScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-        weekListScroll.setVerticalScrollBarEnabled(false);
-        weekList = new LinearLayout(this);
-        weekList.setOrientation(LinearLayout.VERTICAL);
-        weekListScroll.addView(weekList, new ScrollView.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
-        panel.addView(weekListScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(292)
-        ));
+        LinearLayout panel = column();
+        panel.setPadding(0, dp(6), 0, 0);
+        LinearLayout options = row();
+        options.setBackground(pill(color(R.color.outline), 0));
+        options.setPadding(dp(4), dp(4), dp(4), dp(4));
+        String[] names = {"이번 주", "예정", "완료"};
+        for (int i = 0; i < names.length; i++) {
+            int index = i;
+            TextView option = text(names[i], 14, color(R.color.text_secondary), Typeface.BOLD);
+            option.setGravity(Gravity.CENTER);
+            option.setMinimumHeight(dp(48));
+            option.setFocusable(true);
+            option.setOnClickListener(v -> {
+                filter = index;
+                refreshWeek();
+            });
+            filters[i] = option;
+            options.addView(option, flexible());
+        }
+        panel.addView(options);
+        listHeading = text("", 17, color(R.color.text_primary), Typeface.BOLD);
+        listHeading.setPadding(dp(2), dp(16), 0, dp(10));
+        panel.addView(listHeading);
+        weekList = column();
+        panel.addView(weekList);
         return panel;
     }
 
     private View buildCalendarPanel() {
+        LinearLayout pageLayout = column();
         LinearLayout panel = card();
-        panel.addView(eyebrow("캘린더"));
-        panel.addView(sectionTitle("마감일 보기"));
+        panel.setPadding(dp(6), dp(12), dp(6), dp(12));
+        LinearLayout heading = row();
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.addView(sectionTitle("월간 캘린더"), flexible());
+        Button today = compactButton("오늘");
+        today.setContentDescription("오늘 날짜로 이동");
+        today.setOnClickListener(v -> selectDay(startOfToday()));
+        heading.addView(today);
+        heading.setPadding(0, 0, 0, dp(12));
+        pageLayout.addView(heading);
+        pageLayout.addView(panel);
+        dayAgenda = column();
+        pageLayout.addView(dayAgenda);
 
         LinearLayout controls = row();
         controls.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageButton prev = iconImageButton(R.drawable.ic_chevron_left, "이전 달", color(R.color.surface_soft), color(R.color.text_primary));
         prev.setOnClickListener(view -> {
-            visibleMonth.add(Calendar.MONTH, -1);
-            refreshCalendar();
+            moveMonth(-1);
         });
-        controls.addView(prev, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        controls.addView(prev, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         monthTitle = text("", 17, color(R.color.text_primary), Typeface.BOLD);
         monthTitle.setGravity(Gravity.CENTER);
+        monthTitle.setMinimumHeight(dp(48));
+        monthTitle.setCompoundDrawablesWithIntrinsicBounds(null, null, tintedDrawable(R.drawable.ic_expand_more_outline, color(R.color.planner_accent)), null);
+        monthTitle.setFocusable(true);
+        monthTitle.setOnClickListener(v -> new DatePickerDialog(this, (picker, y, m, d) -> {
+            Calendar chosen = startOfToday();
+            chosen.set(y, m, d);
+            selectDay(chosen);
+        }, visibleMonth.get(Calendar.YEAR), visibleMonth.get(Calendar.MONTH), selectedCalendarDay.get(Calendar.DATE)).show());
         controls.addView(monthTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         ImageButton next = iconImageButton(R.drawable.ic_chevron_right, "다음 달", color(R.color.surface_soft), color(R.color.text_primary));
         next.setOnClickListener(view -> {
-            visibleMonth.add(Calendar.MONTH, 1);
-            refreshCalendar();
+            moveMonth(1);
         });
-        controls.addView(next, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        controls.addView(next, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        controls.setPadding(dp(4), 0, dp(4), dp(14));
         panel.addView(controls);
         calendarGrid = new GridLayout(this);
         calendarGrid.setColumnCount(7);
@@ -546,49 +702,41 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
-        return panel;
+        return pageLayout;
+    }
+
+    private void moveMonth(int delta) {
+        Calendar next = (Calendar) visibleMonth.clone();
+        next.add(Calendar.MONTH, delta);
+        next.set(Calendar.DATE, Math.min(selectedCalendarDay.get(Calendar.DATE), next.getActualMaximum(Calendar.DATE)));
+        selectDay(next);
+    }
+
+    private void selectDay(Calendar day) {
+        scrollOffsets[MONTH] = 0;
+        selectedCalendarDay = (Calendar) day.clone();
+        visibleMonth = (Calendar) day.clone();
+        visibleMonth.set(Calendar.DAY_OF_MONTH, 1);
+        refreshCalendar();
     }
 
     private View buildReminderPanel() {
         LinearLayout panel = card();
-        panel.addView(eyebrow("알림 설정"));
-
-        LinearLayout head = row();
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout copy = new LinearLayout(this);
-        copy.setOrientation(LinearLayout.VERTICAL);
-        copy.addView(text("다가오는 수행평가 알림", 19, color(R.color.text_primary), Typeface.BOLD));
-        TextView description = text("마감 전에 휴대폰 알림으로 알려드려요.", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        description.setPadding(0, dp(4), dp(8), 0);
-        copy.addView(description);
-        head.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        reminderToggleButton = compactButton("열기");
-        head.addView(reminderToggleButton);
-        panel.addView(head);
-
-        reminderBody = new LinearLayout(this);
-        reminderBody.setOrientation(LinearLayout.VERTICAL);
-        reminderBody.setPadding(0, dp(16), 0, 0);
-        reminderBody.setVisibility(View.GONE);
-        reminderToggleButton.setOnClickListener(view -> {
-            boolean opening = reminderBody.getVisibility() != View.VISIBLE;
-            reminderBody.setVisibility(opening ? View.VISIBLE : View.GONE);
-            reminderToggleButton.setText(opening ? "접기" : "열기");
-        });
-
-        TextView preparing = text("휴대폰 알림", 12, color(R.color.text_primary), Typeface.BOLD);
-        preparing.setPadding(dp(10), dp(5), dp(10), dp(5));
-        preparing.setBackground(pill(color(R.color.butter_yellow), 0));
-        LinearLayout.LayoutParams preparingParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        preparingParams.bottomMargin = dp(10);
-        reminderBody.addView(preparing, preparingParams);
-
-        TextView notice = text("이 휴대폰에 저장된 미완료 과제를 선택한 날짜·시간에 한 번 알려드려요. 같은 시간의 과제는 한 알림으로 묶어요. 이미 지난 알림 시간은 건너뛰어요.", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        notice.setPadding(dp(14), dp(12), dp(14), dp(12));
-        notice.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
+        LinearLayout reminderHeader = row();
+        reminderHeader.setGravity(Gravity.CENTER_VERTICAL);
+        reminderHeader.addView(sectionTitle("알림 설정"), flexible());
+        reminderOff = outlinedButton("알림 끄기");
+        reminderOff.setTextColor(color(R.color.danger));
+        reminderOff.setPadding(dp(10),0,dp(10),0);
+        reminderHeader.addView(reminderOff);
+        panel.addView(reminderHeader);
+        reminderBody = column();
+        reminderSummary = text("", 14, color(R.color.text_primary), Typeface.NORMAL);
+        reminderSummary.setPadding(dp(14), dp(14), dp(14), dp(14));
+        reminderSummary.setBackground(roundRect(color(R.color.lavender_soft), 0, dp(16)));
+        reminderBody.addView(reminderSummary);
+        TextView notice = text("개인·그룹 과제의 마감일과 새 그룹 일정을 알려드려요. 게스트도 받을 수 있어요. 그룹 알림은 약 30분마다 확인해 늦어질 수 있어요.", 14, color(R.color.text_secondary), Typeface.NORMAL);
+        notice.setPadding(0, dp(12), 0, dp(8));
         reminderBody.addView(notice);
 
         reminderDaySpinner = spinner(new String[]{"1일 전", "2일 전", "3일 전", "7일 전"});
@@ -602,7 +750,8 @@ public class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
-        reminderBody.addView(label("마감 며칠 전에 받을까요?"));
+        reminderDaySpinner.setContentDescription("마감 전 알림 날짜");
+        reminderBody.addView(label("마감일 기준"));
         reminderBody.addView(reminderDaySpinner);
 
         reminderTimeButton = secondaryButton("알림 시간 선택");
@@ -611,7 +760,9 @@ public class MainActivity extends Activity {
         reminderBody.addView(reminderTimeButton);
 
         LinearLayout actions = row();
-        Button save = primaryButton("알림 켜기·저장");
+        Button save = primaryButton("알림 켜기");
+        reminderSave = save;
+        save.setPadding(dp(6), dp(6), dp(6), dp(6));
         save.setOnClickListener(view -> {
             if (reminderDraftTime == null || reminderDraftTime.isEmpty()) {
                 Toast.makeText(this, "알림 시간을 먼저 선택해 주세요", Toast.LENGTH_SHORT).show();
@@ -625,10 +776,10 @@ public class MainActivity extends Activity {
             }
             ReminderScheduler.reschedule(this);
             requestReminderPermission();
-            Toast.makeText(this, "알림 설정을 저장했어요. 아래에서 알림 상태를 확인해 주세요", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "알림 설정을 저장했어요", Toast.LENGTH_SHORT).show();
             refreshReminderSummary();
         });
-        actions.addView(save, new LinearLayout.LayoutParams(0, dp(52), 1));
+        actions.addView(save, new LinearLayout.LayoutParams(0, -2, 1.7f));
 
         Button cancel = secondaryButton("취소");
         cancel.setOnClickListener(view -> {
@@ -636,7 +787,7 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "변경을 취소했어요. 이전 설정을 유지해요.", Toast.LENGTH_SHORT).show();
             refreshReminderSummary();
         });
-        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, dp(52), 1);
+        LinearLayout.LayoutParams cancelParams = flexible();
         cancelParams.leftMargin = dp(8);
         actions.addView(cancel, cancelParams);
         LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
@@ -646,22 +797,7 @@ public class MainActivity extends Activity {
         actionParams.topMargin = dp(12);
         reminderBody.addView(actions, actionParams);
 
-        reminderSummary = text("", 13, color(R.color.text_secondary), Typeface.NORMAL);
-        reminderSummary.setPadding(dp(14), dp(12), dp(14), dp(12));
-        reminderSummary.setBackground(roundRect(color(R.color.lavender_soft), 0, dp(16)));
-        LinearLayout.LayoutParams summaryParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        summaryParams.topMargin = dp(16);
-        reminderBody.addView(reminderSummary, summaryParams);
-
-        // Keep frequent actions visible; system permissions are secondary, expandable controls.
-        LinearLayout utilityActions = row();
-        LinearLayout.LayoutParams utilityParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        utilityParams.topMargin = dp(16);
-        reminderBody.addView(utilityActions, utilityParams);
-        Button disable = secondaryButton("알림 끄기");
-        disable.setOnClickListener(v -> {
+        reminderOff.setOnClickListener(v -> {
             prefs.edit().putBoolean(ReminderScheduler.ENABLED, false).commit();
             ReminderScheduler.reschedule(this);
             getSystemService(android.app.NotificationManager.class).cancel(8202);
@@ -673,10 +809,6 @@ public class MainActivity extends Activity {
             if (!ReminderScheduler.test(this)) requestReminderPermission();
             else Toast.makeText(this, "휴대폰의 알림창을 확인해 주세요", Toast.LENGTH_SHORT).show();
         });
-        utilityActions.addView(test, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        LinearLayout.LayoutParams disableParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        disableParams.leftMargin = dp(12);
-        utilityActions.addView(disable, disableParams);
 
         LinearLayout systemSettings = new LinearLayout(this);
         reminderSystemSettings = systemSettings;
@@ -706,6 +838,9 @@ public class MainActivity extends Activity {
         TextView permissionHelp = text("알림이 안 오거나 늦게 올 때 확인해 주세요.", 13, color(R.color.text_secondary), Typeface.NORMAL);
         permissionHelp.setPadding(dp(2), 0, dp(2), dp(12));
         systemSettings.addView(permissionHelp);
+        LinearLayout.LayoutParams testParams = new LinearLayout.LayoutParams(-1,-2);
+        testParams.bottomMargin = dp(10);
+        systemSettings.addView(test, testParams);
         Button permission = secondaryButton("휴대폰 알림 설정 열기");
         permission.setBackground(pill(color(R.color.surface_primary), 0));
         permission.setOnClickListener(v -> openNotificationSettings());
@@ -742,21 +877,12 @@ public class MainActivity extends Activity {
             firstMissingField = titleInput;
         }
 
-        String subject = subjectSpinner.getSelectedItem().toString();
-        if ("선택".equals(subject)) {
-            subjectErrorText.setVisibility(View.VISIBLE);
+        String subject = currentSubjectFromForm();
+        if (subject.isEmpty()) {
+            subjectInput.setError("과목을 입력해 주세요");
             hasMissingRequiredField = true;
             if (firstMissingField == null) {
-                firstMissingField = subjectSpinner;
-            }
-        } else if ("직접 입력".equals(subject)) {
-            subject = customSubjectInput.getText().toString().trim();
-            if (subject.isEmpty()) {
-                customSubjectInput.setError("과목을 입력해 주세요");
-                hasMissingRequiredField = true;
-                if (firstMissingField == null) {
-                    firstMissingField = customSubjectInput;
-                }
+                firstMissingField = subjectInput;
             }
         }
 
@@ -771,7 +897,10 @@ public class MainActivity extends Activity {
 
         if (hasMissingRequiredField) {
             if (firstMissingField != null) {
-                firstMissingField.requestFocus();
+                View missing = firstMissingField;
+                missing.requestFocus();
+                missing.post(() -> missing.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, missing.getWidth(), missing.getHeight() + dp(40)), true));
             }
             Toast.makeText(this, "입력하지 않은 항목을 확인해 주세요", Toast.LENGTH_SHORT).show();
             return;
@@ -792,27 +921,6 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        boolean publicSelected = visibilitySpinner.getSelectedItemPosition() == 1;
-        detachUnpublished(assignment);
-        FirebaseUser publisher = firebaseAuth.getCurrentUser();
-        if ((!assignment.cloudId.isEmpty() || publicSelected) &&
-                (publisher == null || publisher.isAnonymous()
-                 || !AssignmentPublication.canWrite(assignment.ownerUid, publisher.getUid())
-                 || publisher.getUid().equals(DeletionJournal.pendingUid(this)))) {
-            Toast.makeText(this, "공개 과제는 작성한 계정으로 로그인한 후 저장해 주세요", Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (publicSelected) {
-            try {
-                AssignmentPublication.fields(assignment.id, publisher.getUid(), title, subject, period,
-                    detailInput.getText().toString().trim(), selectedDueDate.getTimeInMillis(), assignment.complete);
-            } catch (IllegalArgumentException error) {
-                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show(); return;
-            }
-            if (assignment.cloudId.isEmpty()) assignment.cloudId = java.util.UUID.randomUUID().toString();
-            assignment.ownerUid = publisher.getUid();
-        }
-        assignment.isPublic = publicSelected;
         assignment.title = title;
         assignment.subject = subject;
         assignment.detail = detailInput.getText().toString().trim();
@@ -827,7 +935,7 @@ public class MainActivity extends Activity {
             assignments.add(assignment);
         }
 
-        if (!savePublication(assignment, false)) {
+        if (!saveAssignments()) {
             loadAssignments();
             Toast.makeText(this, "저장하지 못했어요. 입력 내용은 유지되니 다시 시도해 주세요", Toast.LENGTH_LONG).show();
             return;
@@ -837,7 +945,25 @@ public class MainActivity extends Activity {
         clearForm();
         updateFormMode();
         refreshUi();
-        Toast.makeText(this, assignment.cloudId.isEmpty() ? "휴대폰에 저장했어요" : "휴대폰에 저장했어요. 공개 여부는 ‘공개 범위’ 아래 안내를 확인해 주세요", Toast.LENGTH_LONG).show();
+        if (page == FORM && returnPage == MONTH) selectDay(startOfDay(assignment.dueMillis));
+        else if (!assignment.complete && assignment.dueMillis >= startOfToday().getTimeInMillis()) filter = UPCOMING;
+        refreshWeek();
+        leavePage();
+        Toast.makeText(this, "휴대폰에 저장했어요", Toast.LENGTH_LONG).show();
+    }
+
+    private void updateDueDate() {
+        dueDateButton.setText(dateFormat.format(selectedDueDate.getTime()));
+        Calendar day = startOfToday();
+        for (int i = 0; i < quickDates.length; i++) {
+            if (i > 0) day.add(Calendar.DATE, i == 1 ? 1 : 6);
+            boolean selected = sameDay(day.getTimeInMillis(), selectedDueDate.getTimeInMillis());
+            TextView chip = quickDates[i];
+            chip.setSelected(selected);
+            chip.setBackground(pill(color(selected ? R.color.lavender_soft : R.color.surface_primary), color(selected ? R.color.planner_focus : R.color.outline)));
+            chip.setTextColor(color(selected ? R.color.planner_accent : R.color.text_secondary));
+            PlannerUi.feedback(chip);
+        }
     }
 
     private void pickDate() {
@@ -846,7 +972,7 @@ public class MainActivity extends Activity {
             (view, year, month, dayOfMonth) -> {
                 selectedDueDate.set(year, month, dayOfMonth, 0, 0, 0);
                 selectedDueDate.set(Calendar.MILLISECOND, 0);
-                dueDateButton.setText(dateFormat.format(selectedDueDate.getTime()));
+                updateDueDate();
             },
             selectedDueDate.get(Calendar.YEAR),
             selectedDueDate.get(Calendar.MONTH),
@@ -927,7 +1053,7 @@ public class MainActivity extends Activity {
             thumbnail.setPadding(0, 0, dp(8), 0);
 
             ImageView image = new ImageView(this);
-            image.setImageURI(uri);
+            PhotoThumbnails.load(image, uri, dp(88), R.drawable.ic_photo);
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             image.setContentDescription("선택한 사진 미리보기");
             image.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
@@ -935,13 +1061,11 @@ public class MainActivity extends Activity {
             image.setOnClickListener(view -> openPhoto(uri));
             thumbnail.addView(image, new FrameLayout.LayoutParams(dp(88), dp(88)));
 
-            TextView removeButton = photoRemoveButton();
+            ImageView removeButton = closeVisual(color(R.color.danger),Color.WHITE);
             FrameLayout removeTarget = iconTouchTarget(removeButton, dp(24), "첨부사진 삭제");
             removeTarget.setOnClickListener(view -> removeSelectedPhoto(uri));
             FrameLayout.LayoutParams removeParams = new FrameLayout.LayoutParams(dp(48), dp(48));
             removeParams.gravity = Gravity.TOP | Gravity.RIGHT;
-            removeParams.topMargin = dp(-9);
-            removeParams.rightMargin = dp(-1);
             thumbnail.addView(removeTarget, removeParams);
 
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(96), dp(88));
@@ -969,7 +1093,7 @@ public class MainActivity extends Activity {
         refreshWeek();
         refreshCalendar();
         refreshReminderSummary();
-        dueDateButton.setText(dateFormat.format(selectedDueDate.getTime()));
+        updateDueDate();
     }
 
     private void refreshNearest() {
@@ -984,24 +1108,24 @@ public class MainActivity extends Activity {
                 overdueItems.add(assignment);
                 continue;
             }
-            if (nearestUpcoming == null || assignment.dueMillis < nearestUpcoming.dueMillis) {
+            if (nearestUpcoming == null || compareDue(assignment, nearestUpcoming) < 0) {
                 nearestUpcoming = assignment;
             }
         }
         Collections.sort(overdueItems, (a, b) -> Long.compare(a.dueMillis, b.dueMillis));
 
         if (nearestUpcoming == null) {
-            nearestText.setText("다가오는 수행평가가 없어요");
-            nearestMetaText.setText(overdueItems.isEmpty()
-                ? "등록 버튼으로 첫 일정을 추가해 보세요."
-                : "기한 지난 과제를 먼저 확인해 주세요.");
-            nearestCard.setOnClickListener(null);
-            nearestCard.setContentDescription("다가오는 수행평가 없음");
+            nearestBadge.setText("새 일정");
+            nearestText.setText("예정된 과제가 없어요");
+            nearestMetaText.setText("수행평가 등록하기  →");
+            nearestCard.setOnClickListener(v -> openFormAndScroll());
+            nearestCard.setContentDescription("예정된 과제 없음, 수행평가 등록");
         } else {
             Assignment target = nearestUpcoming;
             nearestText.setText(target.title);
-            String dueLabel = sameDay(target.dueMillis, today) ? "오늘 마감" : shortDateFormat.format(target.dueMillis);
-            nearestMetaText.setText(dueLabel + " · " + target.subject + " · " + target.period + " · " + dDayText(target.dueMillis));
+            String dueLabel = sameDay(target.dueMillis, today) ? "오늘 마감" : dDayText(target.dueMillis);
+            nearestBadge.setText(dueLabel);
+            nearestMetaText.setText(target.subject + "  ·  " + shortDateFormat.format(target.dueMillis) + "  ·  " + target.period);
             nearestCard.setOnClickListener(view -> showDetail(target));
             nearestCard.setContentDescription("다가오는 수행평가, " + target.title + ", " + dueLabel + ", 상세 보기");
         }
@@ -1012,7 +1136,6 @@ public class MainActivity extends Activity {
         } else {
             overdueCard.setVisibility(View.VISIBLE);
             overdueText.setText("기한 지난 과제 " + overdueItems.size() + "개");
-            overdueMetaText.setText("자동 완료하지 않았어요. 눌러서 확인해요.");
             ArrayList<Assignment> overdueCopy = new ArrayList<>(overdueItems);
             overdueCard.setContentDescription("기한 지난 과제 " + overdueItems.size() + "개, 목록 보기");
             overdueCard.setOnClickListener(view -> showAssignmentListDialog(
@@ -1042,72 +1165,93 @@ public class MainActivity extends Activity {
                 upcomingCount++;
             }
         }
-        brandSubtitle.setText("이번 주 " + weekCount + "개 · 예정 " + upcomingCount + "개");
+        dateHeading.setText(new SimpleDateFormat("M월 d일 EEEE", Locale.KOREAN).format(today));
+        brandSubtitle.setText("이번 주 미완료 " + weekCount + "개  ·  예정 " + upcomingCount + "개");
+    }
+
+    private int compareDue(Assignment a, Assignment b) {
+        int result = Long.compare(a.dueMillis, b.dueMillis);
+        return result == 0 ? a.period.compareTo(b.period) : result;
+    }
+
+    private List<Assignment> itemsOn(Calendar date) {
+        List<Assignment> items = new ArrayList<>();
+        long start = date.getTimeInMillis();
+        Calendar end = (Calendar) date.clone();
+        end.add(Calendar.DATE, 1);
+        for (Assignment item : assignments) {
+            if (item.dueMillis >= start && item.dueMillis < end.getTimeInMillis()) items.add(item);
+        }
+        Collections.sort(items, this::compareDue);
+        return items;
     }
 
     private void refreshWeek() {
         weekList.removeAllViews();
-        Calendar start = startOfToday();
-        start.set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY);
-        Calendar end = (Calendar) start.clone();
-        end.add(Calendar.DAY_OF_MONTH, 6);
-
-        TextView range = text(shortDateFormat.format(start.getTime()) + " ~ " + shortDateFormat.format(end.getTime()), 13, color(R.color.text_primary), Typeface.BOLD);
-        range.setBackground(pill(color(R.color.lavender), 0));
-        range.setPadding(dp(10), dp(5), dp(10), dp(5));
-        weekList.addView(range, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
-
-        List<Assignment> weekItems = new ArrayList<>();
-        for (Assignment assignment : assignments) {
-            if (assignment.dueMillis >= start.getTimeInMillis() && assignment.dueMillis <= end.getTimeInMillis()) {
-                weekItems.add(assignment);
-            }
+        weekStrip.removeAllViews();
+        Calendar today = startOfToday();
+        Calendar cursor = (Calendar) today.clone();
+        cursor.add(Calendar.DATE, 1 - cursor.get(Calendar.DAY_OF_WEEK));
+        List<Assignment> items = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            Calendar day = (Calendar) cursor.clone();
+            List<Assignment> dayItems = itemsOn(day);
+            if (filter == WEEK) items.addAll(dayItems);
+            boolean current = today.getTimeInMillis() == day.getTimeInMillis();
+            int ink = current ? Color.WHITE : calendarDateColor(true, i == 0, i == 6, holidayInfo(day) != null);
+            LinearLayout tile = column();
+            tile.setGravity(Gravity.CENTER);
+            tile.setMinimumHeight(dp(68));
+            tile.setPadding(0, dp(6), 0, dp(6));
+            tile.setBackground(roundRect(current ? color(R.color.planner_accent) : Color.WHITE, 0, dp(15)));
+            tile.addView(text(new SimpleDateFormat("E", Locale.KOREAN).format(day.getTime()), 12, ink, Typeface.NORMAL), -2, -2);
+            TextView number = text(String.valueOf(day.get(Calendar.DATE)), 16, ink, Typeface.BOLD);
+            number.setPadding(0, dp(3), 0, dp(4));
+            tile.addView(number, -2, -2);
+            View dot = new View(this);
+            dot.setBackground(circle(current ? Color.WHITE : color(R.color.planner_accent)));
+            dot.setVisibility(dayItems.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+            tile.addView(dot, dp(5), dp(5));
+            tile.setFocusable(true);
+            tile.setContentDescription((current ? "오늘, " : "") + dateFormat.format(day.getTime()) + ", 과제 " + dayItems.size() + "개, 캘린더 보기");
+            tile.setOnClickListener(v -> {
+                selectDay(day);
+                showPage(MONTH);
+            });
+            LinearLayout.LayoutParams params = flexible();
+            if (i != 0) params.leftMargin = dp(4);
+            weekStrip.addView(tile, params);
+            cursor.add(Calendar.DATE, 1);
         }
-        Collections.sort(weekItems, (a, b) -> Long.compare(a.dueMillis, b.dueMillis));
-        resizeWeekList(weekItems.size());
-
-        if (weekItems.isEmpty()) {
-            TextView empty = text("이번 주에 수행평가가 없습니다.", 14, color(R.color.text_secondary), Typeface.NORMAL);
+        for (int i = 0; i < filters.length; i++) {
+            filters[i].setSelected(i == filter);
+            filters[i].setBackground(pill(i == filter ? Color.WHITE : Color.TRANSPARENT, 0));
+            filters[i].setTextColor(color(i == filter ? R.color.planner_accent : R.color.text_secondary));
+        }
+        if (filter != WEEK) {
+            for (Assignment item : assignments) {
+                if (filter == DONE ? item.complete : !item.complete && item.dueMillis >= today.getTimeInMillis()) items.add(item);
+            }
+            Collections.sort(items, (a, b) -> filter == DONE ? compareDue(b, a) : compareDue(a, b));
+        }
+        String label = filter == WEEK ? "이번 주 수행평가" : filter == DONE ? "완료한 수행평가" : "예정된 수행평가";
+        listHeading.setText(label + "  " + items.size() + "개");
+        if (items.isEmpty()) {
+            TextView empty = text(filter == WEEK ? "이번 주에 등록된 과제가 없어요."
+                : filter == DONE ? "완료한 과제가 여기에 모여요." : "다가오는 과제가 없어요.",
+                15, color(R.color.text_secondary), Typeface.NORMAL);
+            empty.setPadding(dp(12), dp(24), dp(12), dp(24));
             empty.setGravity(Gravity.CENTER);
-            empty.setPadding(dp(12), dp(18), dp(12), dp(18));
-            empty.setBackground(roundRect(color(R.color.surface_primary), 0, dp(18)));
-            LinearLayout.LayoutParams emptyParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            emptyParams.topMargin = dp(12);
-            weekList.addView(empty, emptyParams);
-            return;
+            empty.setBackground(roundRect(Color.WHITE, 0, dp(18)));
+            weekList.addView(empty);
         }
-
-        boolean compactRows = weekItems.size() > 2;
-        for (int index = 0; index < weekItems.size(); index++) {
-            View row = assignmentRow(weekItems.get(index), compactRows);
-            if (index == 0) {
-                LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) row.getLayoutParams();
-                params.topMargin = dp(12);
-                row.setLayoutParams(params);
-            }
-            weekList.addView(row);
-        }
-    }
-
-    private void resizeWeekList(int itemCount) {
-        if (weekListScroll == null) {
-            return;
-        }
-        ViewGroup.LayoutParams params = weekListScroll.getLayoutParams();
-        int visibleItems = Math.min(Math.max(itemCount, 1), 2);
-        params.height = dp(itemCount > 2 ? 292 : 64 + (visibleItems * 96));
-        weekListScroll.setLayoutParams(params);
+        for (Assignment item : items) weekList.addView(assignmentRow(item));
     }
 
     private void refreshCalendar() {
         calendarGrid.removeAllViews();
         monthTitle.setText(String.format(Locale.KOREAN, "%d년 %d월", visibleMonth.get(Calendar.YEAR), visibleMonth.get(Calendar.MONTH) + 1));
+        monthTitle.setContentDescription(monthTitle.getText() + ", 날짜로 바로 이동");
 
         String[] weekdays = {"일", "월", "화", "수", "목", "금", "토"};
         for (int index = 0; index < weekdays.length; index++) {
@@ -1127,10 +1271,39 @@ public class MainActivity extends Activity {
         int firstDayOffset = cursor.get(Calendar.DAY_OF_WEEK) - 1;
         cursor.add(Calendar.DAY_OF_MONTH, -firstDayOffset);
 
-        for (int i = 0; i < 42; i++) {
+        int weeks = (firstDayOffset + visibleMonth.getActualMaximum(Calendar.DAY_OF_MONTH) + 6) / 7;
+        for (int i = 0; i < weeks * 7; i++) {
             calendarGrid.addView(dayCell(cursor), cellParams());
             cursor.add(Calendar.DAY_OF_MONTH, 1);
         }
+        dayAgenda.removeAllViews();
+        boolean sameMonth = visibleMonth.get(Calendar.YEAR) == selectedCalendarDay.get(Calendar.YEAR)
+            && visibleMonth.get(Calendar.MONTH) == selectedCalendarDay.get(Calendar.MONTH);
+        if (!sameMonth) {
+            dayAgenda.addView(text("날짜를 눌러 일정을 확인하세요.", 14, color(R.color.text_secondary), Typeface.NORMAL));
+            return;
+        }
+        List<Assignment> selected = itemsOn(selectedCalendarDay);
+        HolidayInfo holiday = holidayInfo(selectedCalendarDay);
+        LinearLayout heading = row();
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        TextView date = text(dateFormat.format(selectedCalendarDay.getTime()) + (holiday == null ? "" : " · " + holiday.shortName),
+            16, color(R.color.text_primary), Typeface.BOLD);
+        heading.addView(date, flexible());
+        Button add = compactButton("등록");
+        add.setContentDescription("선택한 날짜에 수행평가 등록");
+        add.setOnClickListener(v -> openNewAssignment((Calendar) selectedCalendarDay.clone()));
+        heading.addView(add);
+        heading.setPadding(0, 0, 0, dp(8));
+        dayAgenda.addView(heading);
+        if (selected.isEmpty()) dayAgenda.addView(text("이날은 등록된 과제가 없어요.", 14, color(R.color.text_secondary), Typeface.NORMAL));
+        for (Assignment item : selected) dayAgenda.addView(assignmentRow(item));
+    }
+
+    // API 23's Layout constant is identical to the newer LineBreaker constant in the SDK annotation.
+    @android.annotation.SuppressLint("WrongConstant")
+    private void balanceHolidayLabel(TextView label) {
+        label.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_BALANCED);
     }
 
     private View dayCell(Calendar day) {
@@ -1138,45 +1311,45 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(2), dp(6), dp(2), dp(5));
-        cell.setMinimumHeight(dp(70));
+        cell.setMinimumHeight(dp(52));
 
         boolean inVisibleMonth = day.get(Calendar.MONTH) == visibleMonth.get(Calendar.MONTH);
         HolidayInfo holiday = holidayInfo(day);
         boolean isSunday = day.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY;
         boolean isSaturday = day.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY;
         int textColor = calendarDateColor(inVisibleMonth, isSunday, isSaturday, holiday != null);
-        TextView number = text(String.valueOf(day.get(Calendar.DAY_OF_MONTH)), 12, textColor, Typeface.BOLD);
+        TextView number = text(String.valueOf(day.get(Calendar.DAY_OF_MONTH)), 14, textColor, Typeface.BOLD);
         number.setGravity(Gravity.CENTER);
         boolean isSelected = sameDay(day.getTimeInMillis(), selectedCalendarDay.getTimeInMillis());
         boolean isToday = sameDay(day.getTimeInMillis(), startOfToday().getTimeInMillis());
         if (isSelected) {
-            number.setBackground(circle(color(R.color.lavender_strong)));
+            number.setBackground(circle(color(R.color.planner_accent)));
+            number.setTextColor(Color.WHITE);
         } else if (isToday) {
-            number.setBackground(circle(color(R.color.butter_yellow)));
+            number.setBackground(circle(color(R.color.lavender)));
+            number.setTextColor(color(R.color.planner_accent));
         } else if (holiday != null && inVisibleMonth) {
             number.setBackground(circle(color(R.color.holiday_soft)));
         }
+        number.setSingleLine(true);
+        if (android.os.Build.VERSION.SDK_INT >= 26)
+            number.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);
         cell.addView(number, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
         if (holiday != null && inVisibleMonth) {
             TextView holidayLabel = text(holiday.shortName, 9, color(R.color.calendar_holiday), Typeface.BOLD);
             holidayLabel.setGravity(Gravity.CENTER);
-            holidayLabel.setMaxLines(1);
-            holidayLabel.setPadding(dp(3), dp(1), dp(3), dp(1));
+            holidayLabel.setPadding(0,dp(1),0,dp(1));
+            balanceHolidayLabel(holidayLabel);
             LinearLayout.LayoutParams holidayParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             );
             holidayParams.topMargin = dp(3);
             cell.addView(holidayLabel, holidayParams);
         }
 
-        List<Assignment> dayAssignments = new ArrayList<>();
-        for (Assignment assignment : assignments) {
-            if (sameDay(day.getTimeInMillis(), assignment.dueMillis)) {
-                dayAssignments.add(assignment);
-            }
-        }
+        List<Assignment> dayAssignments = itemsOn(day);
         if (!dayAssignments.isEmpty()) {
             View dot = new View(this);
             boolean allComplete = true;
@@ -1186,15 +1359,18 @@ public class MainActivity extends Activity {
                     break;
                 }
             }
-            dot.setBackground(circle(color(allComplete ? R.color.completed : R.color.charcoal)));
+            dot.setBackground(circle(color(allComplete ? R.color.planner_done : R.color.planner_accent)));
             LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(6), dp(6));
             dotParams.topMargin = holiday != null && inVisibleMonth ? dp(3) : dp(5);
             cell.addView(dot, dotParams);
         }
         Calendar clickedDay = (Calendar) day.clone();
+        cell.setFocusable(true);
+        cell.setSelected(isSelected);
+        cell.setContentDescription((isToday ? "오늘, " : "") + dateFormat.format(day.getTime())
+            + (holiday == null ? "" : ", " + holiday.shortName) + ", 과제 " + dayAssignments.size() + "개");
         cell.setOnClickListener(view -> {
-            selectedCalendarDay = clickedDay;
-            refreshCalendar();
+            selectDay(clickedDay);
             if (dayAssignments.size() == 1) {
                 showDetail(dayAssignments.get(0));
             } else if (dayAssignments.size() > 1) {
@@ -1204,68 +1380,151 @@ public class MainActivity extends Activity {
         return cell;
     }
 
-    private View assignmentRow(Assignment assignment) {
-        return assignmentRow(assignment, false);
+    private Dialog openSearch() {
+        Dialog dialog = new Dialog(this, R.style.AppTheme);
+        LinearLayout screen = column();
+        screen.setFitsSystemWindows(true);
+        screen.setBackgroundColor(color(R.color.app_background));
+        LinearLayout bar = row();
+        bar.setPadding(dp(4),dp(8),dp(8),dp(8));
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        ImageButton back = iconImageButton(R.drawable.ic_chevron_left, "검색 닫기", Color.TRANSPARENT, color(R.color.text_primary));
+        back.setOnClickListener(v -> dialog.dismiss());
+        bar.addView(back,dp(48),dp(48));
+        EditText query = editText("과제명, 과목, 내용");
+        query.setContentDescription("내 수행평가 검색");
+        query.setSingleLine(true);
+        query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        bar.addView(query, flexible());
+        ImageButton clear = iconImageButton(R.drawable.ic_close, "검색어 지우기", Color.TRANSPARENT, color(R.color.text_secondary));
+        clear.setOnClickListener(v -> query.setText(""));
+        bar.addView(clear,dp(48),dp(48));
+        screen.addView(bar);
+        TextView count = text("",14,color(R.color.text_secondary),Typeface.BOLD);
+        count.setPadding(dp(16),dp(10),dp(16),dp(14));
+        count.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        screen.addView(count);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout results = column();
+        results.setPadding(dp(16),0,dp(16),dp(16));
+        scroll.addView(results);
+        screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        Runnable search = () -> {
+            String key = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+            clear.setVisibility(key.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+            results.removeAllViews();
+            List<Assignment> matches = new ArrayList<>();
+            for (Assignment item : assignments) {
+                String haystack = item.title + " " + item.subject + " " + item.period + " " + item.detail;
+                if (haystack.toLowerCase(Locale.ROOT).contains(key)) matches.add(item);
+            }
+            Collections.sort(matches, (a,b) -> a.complete == b.complete ? compareDue(a,b) : a.complete ? 1 : -1);
+            count.setText(matches.isEmpty() ? (key.isEmpty() ? "아직 저장된 과제가 없어요." : "검색 결과가 없어요. 다른 단어를 입력해 보세요.")
+                : (key.isEmpty() ? "내 과제 전체" : "검색 결과") + "  " + matches.size() + "개");
+            for (Assignment item : matches) {
+                View result = assignmentRow(item, false);
+                result.setOnClickListener(v -> { dialog.dismiss(); showDetail(item); });
+                results.addView(result);
+            }
+            scroll.scrollTo(0,0);
+        };
+        query.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(android.text.Editable s) {
+                query.removeCallbacks(search);
+                query.postDelayed(search, 120);
+            }
+        });
+        dialog.setOnDismissListener(d -> query.removeCallbacks(search));
+        search.run();
+        dialog.setContentView(screen);
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE |
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        query.requestFocus();
+        dialog.show();
+        return dialog;
     }
 
-    private View assignmentRow(Assignment assignment, boolean compact) {
-        LinearLayout row = surfaceCard(assignment.complete ? color(R.color.completed) : color(R.color.surface_primary), color(R.color.outline));
-        if (compact) {
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(14), dp(10), dp(12), dp(10));
-            row.setMinimumHeight(dp(58));
-            LinearLayout.LayoutParams compactParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            compactParams.bottomMargin = dp(8);
-            row.setLayoutParams(compactParams);
-            row.setOnClickListener(view -> showDetail(assignment));
+    private View assignmentRow(Assignment item) {
+        return assignmentRow(item, true);
+    }
 
-            LinearLayout copy = new LinearLayout(this);
-            copy.setOrientation(LinearLayout.VERTICAL);
-
-            TextView title = text(assignment.title, 14, color(R.color.text_primary), Typeface.BOLD);
-            title.setSingleLine(true);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            copy.addView(title);
-
-            String meta = assignment.subject + " · " + shortDateFormat.format(assignment.dueMillis) + " · " + assignment.period + (assignment.complete ? " · 완료" : "");
-            TextView metaText = text(meta, 11, color(R.color.text_secondary), Typeface.NORMAL);
-            metaText.setSingleLine(true);
-            metaText.setEllipsize(TextUtils.TruncateAt.END);
-            metaText.setPadding(0, dp(4), dp(8), 0);
-            copy.addView(metaText);
-
-            row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-
-            TextView dday = text(dDayText(assignment.dueMillis), 11, color(R.color.text_primary), Typeface.BOLD);
-            dday.setPadding(dp(9), dp(4), dp(9), dp(4));
-            dday.setBackground(pill(color(R.color.lavender), 0));
-            row.addView(dday);
-            return row;
+    private View assignmentRow(Assignment item, boolean quickAction) {
+        LinearLayout line = row();
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setMinimumHeight(dp(72));
+        line.setPadding(dp(12), dp(10), dp(6), dp(10));
+        line.setBackground(roundRect(Color.WHITE, 0, dp(18)));
+        PlannerUi.feedback(line);
+        line.setOnClickListener(v -> showDetail(item));
+        line.setFocusable(true);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(10);
+        line.setLayoutParams(params);
+        long today = startOfToday().getTimeInMillis();
+        boolean late = !item.complete && item.dueMillis < today;
+        boolean due = !item.complete && sameDay(today, item.dueMillis);
+        int ink = color(item.complete ? R.color.planner_done : late || due ? R.color.danger : R.color.planner_accent);
+        int background = color(item.complete ? R.color.completed : late || due ? R.color.danger_soft : R.color.lavender_soft);
+        TextView date = text(new SimpleDateFormat("M.d\nE", Locale.KOREAN).format(item.dueMillis), 13, ink, Typeface.BOLD);
+        date.setGravity(Gravity.CENTER);
+        date.setMinimumHeight(dp(48));
+        date.setBackground(roundRect(background, 0, dp(14)));
+        boolean narrow = getResources().getConfiguration().screenWidthDp < 355 || getResources().getConfiguration().fontScale > 1.18f;
+        if (!narrow) line.addView(date, new LinearLayout.LayoutParams(dp(54), -2));
+        LinearLayout copy = column();
+        copy.setPadding(narrow ? 0 : dp(12), 0, dp(4), 0);
+        TextView name = text(item.title, 16, color(R.color.text_primary), Typeface.BOLD);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(name);
+        TextView meta = text(item.subject + " · " + item.period, 13, color(R.color.text_secondary), Typeface.NORMAL);
+        meta.setPadding(0, dp(5), 0, 0);
+        meta.setMaxLines(2);
+        meta.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(meta);
+        line.addView(copy, flexible());
+        String state = item.complete ? "완료" : late ? "기한 지남" : due ? "오늘 마감" : dDayText(item.dueMillis);
+        TextView status = text(state, 13, ink, Typeface.BOLD);
+        if (narrow) {
+            status.setText(shortDateFormat.format(item.dueMillis) + " · " + state);
+            status.setPadding(0,dp(4),0,0);
+            copy.addView(status);
+        } else line.addView(status, -2, -2);
+        if (quickAction) {
+            ImageButton toggle = iconImageButton(item.complete ? R.drawable.ic_check_circle_outline : R.drawable.ic_pending,
+                item.title + (item.complete ? " 미완료로 변경" : " 완료로 변경"), Color.TRANSPARENT,
+                color(item.complete ? R.color.planner_done : R.color.text_secondary));
+            toggle.setElevation(0);
+            toggle.setOnClickListener(v -> toggleCompletion(item,true));
+            line.addView(toggle,dp(48),dp(48));
+        } else {
+            ImageView arrow = new ImageView(this);
+            arrow.setImageDrawable(tintedDrawable(R.drawable.ic_chevron_right,color(R.color.text_secondary)));
+            line.addView(arrow,dp(32),dp(24));
         }
+        line.setContentDescription(item.title + ", " + item.subject + ", " + item.period + ", " + dateFormat.format(item.dueMillis) + ", " + state + ", 상세 보기");
+        return line;
+    }
 
-        row.setPadding(dp(18), dp(15), dp(18), dp(15));
-        row.setOnClickListener(view -> showDetail(assignment));
-
-        LinearLayout top = row();
-        TextView subject = text(assignment.subject, 12, color(R.color.text_secondary), Typeface.BOLD);
-        top.addView(subject, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView dday = text(dDayText(assignment.dueMillis), 12, color(R.color.text_primary), Typeface.BOLD);
-        dday.setPadding(dp(10), dp(5), dp(10), dp(5));
-        dday.setBackground(pill(color(R.color.lavender), 0));
-        top.addView(dday);
-        row.addView(top);
-
-        TextView title = text(assignment.title, 16, color(R.color.text_primary), Typeface.BOLD);
-        title.setPadding(0, dp(5), 0, dp(5));
-        row.addView(title);
-
-        String meta = shortDateFormat.format(assignment.dueMillis) + " · " + assignment.period + (assignment.complete ? " · 완료" : "");
-        row.addView(text(meta, 13, color(R.color.text_secondary), Typeface.NORMAL));
-        return row;
+    private void toggleCompletion(Assignment item, boolean allowUndo) {
+        if (findAssignmentById(item.id) != item) return;
+        undoBar.removeCallbacks(hideUndo);
+        undoBar.setVisibility(View.GONE);
+        item.complete = !item.complete;
+        if (!saveAssignments()) {
+            loadAssignments();
+            refreshUi();
+            Toast.makeText(this,"저장하지 못했어요",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        refreshUi();
+        if (!allowUndo) return;
+        undoText.setText(item.complete ? "완료했어요" : "미완료로 변경했어요");
+        undoButton.setOnClickListener(v -> toggleCompletion(item,false));
+        undoBar.setVisibility(View.VISIBLE);
+        undoBar.postDelayed(hideUndo, 6500);
     }
 
     private void showAssignmentsForDay(List<Assignment> dayAssignments) {
@@ -1384,8 +1643,6 @@ public class MainActivity extends Activity {
         FrameLayout close = closeButtonTarget("상세 정보 닫기", color(R.color.surface_soft), color(R.color.text_primary));
         close.setOnClickListener(view -> dialog.dismiss());
         head.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        card.addView(head);
-
         ScrollView detailScroll = new MaxHeightScrollView(this, (int) (getResources().getDisplayMetrics().heightPixels * 0.48f));
         detailScroll.setFillViewport(false);
         detailScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
@@ -1397,11 +1654,12 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
+        detailContent.addView(head);
         TextView meta = text(assignment.subject + " · " + assignment.period + " · " + dateFormat.format(assignment.dueMillis), 13, color(R.color.text_secondary), Typeface.NORMAL);
         meta.setPadding(0, dp(10), 0, 0);
         detailContent.addView(meta);
 
-        TextView dday = text(dDayText(assignment.dueMillis), 13, color(R.color.text_primary), Typeface.BOLD);
+        TextView dday = text(assignment.complete ? "완료" : dDayText(assignment.dueMillis), 13, color(R.color.text_primary), Typeface.BOLD);
         dday.setPadding(dp(12), dp(6), dp(12), dp(6));
         dday.setBackground(pill(assignment.complete ? color(R.color.completed) : color(R.color.butter_yellow), 0));
         LinearLayout.LayoutParams ddayParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1422,35 +1680,20 @@ public class MainActivity extends Activity {
             TextView photoLabel = eyebrow("첨부사진");
             photoLabel.setPadding(0, dp(20), 0, dp(8));
             detailContent.addView(photoLabel);
-            HorizontalScrollView scroll = new HorizontalScrollView(this);
-            scroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout photos = row();
-            for (String photo : assignment.photos) {
-                ImageView image = new ImageView(this);
-                image.setImageURI(Uri.parse(photo));
-                image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                image.setContentDescription("첨부사진 크게 보기");
-                image.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
-                image.setClipToOutline(true);
-                image.setOnClickListener(view -> openPhoto(Uri.parse(photo)));
-                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(92), dp(92));
-                params.rightMargin = dp(8);
-                photos.addView(image, params);
-            }
-            scroll.addView(photos);
-            detailContent.addView(scroll);
+            detailContent.addView(detailPhotos(assignment.photos));
         }
 
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
+        scrollParams.weight = 1;
         scrollParams.topMargin = dp(6);
         card.addView(detailScroll, scrollParams);
 
         LinearLayout actions = row();
         LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actionsParams.topMargin = dp(22);
+        actionsParams.topMargin = dp(14);
         Button delete = actionButton("삭제", color(R.color.danger_soft), color(R.color.danger));
         delete.setOnClickListener(view -> confirmDelete(assignment, dialog));
         actions.addView(delete, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -1462,36 +1705,44 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams editParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         editParams.leftMargin = dp(8);
         actions.addView(edit, editParams);
-        Button complete = actionButton(assignment.complete ? "미완료로 변경" : "완료로 변경", color(R.color.charcoal), Color.WHITE);
-        complete.setTextSize(assignment.complete ? 12 : 13);
+        Button complete = actionButton(assignment.complete ? "완료 취소" : "완료", color(R.color.planner_accent), Color.WHITE);
+        complete.setContentDescription(assignment.complete ? "미완료로 변경" : "완료로 변경");
+        for (Button action : new Button[]{delete, edit, complete}) {
+            action.setPadding(dp(4), dp(6), dp(4), dp(6));
+        }
+        actions.setGravity(Gravity.CENTER_VERTICAL);
         complete.setOnClickListener(view -> {
-            if (!canManagePublication(assignment)) return;
-            detachUnpublished(assignment);
-            assignment.complete = !assignment.complete;
-            if (!savePublication(assignment, false)) {
-                loadAssignments();
-                Toast.makeText(this, "저장하지 못했어요", Toast.LENGTH_SHORT).show();
-            }
-            refreshUi();
+            toggleCompletion(assignment,true);
             dialog.dismiss();
         });
-        LinearLayout.LayoutParams completeParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        LinearLayout.LayoutParams completeParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f);
         completeParams.leftMargin = dp(8);
         actions.addView(complete, completeParams);
-        if (!isLocalOnly(assignment) && !ownsPublication(assignment)) {
-            edit.setEnabled(false);
-            complete.setEnabled(false);
-            delete.setEnabled(false);
-        }
-        card.addView(text(assignment.isPublic ? "공개 과제 · 작성자만 수정할 수 있어요" : "비공개 과제 · 내 휴대폰에서만 보여요",
-            13, color(R.color.text_secondary), Typeface.NORMAL));
-        if (!assignment.cloudId.isEmpty() && AssignmentSync.get(this).hasPending(assignment.cloudId))
-            card.addView(text("변경 대기 중 · 다른 사람에게 이전 내용이 보일 수 있어요", 13, color(R.color.text_secondary), Typeface.NORMAL));
         card.addView(actions, actionsParams);
 
         dialog.setContentView(card);
         dialog.show();
         styleCenteredDialog(dialog, 0.92f, 440);
+    }
+
+    private HorizontalScrollView detailPhotos(List<String> attachments) {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout photos = row();
+        for (String photo : attachments) {
+            ImageView image = new ImageView(this);
+            PhotoThumbnails.load(image, Uri.parse(photo), dp(92), R.drawable.ic_photo);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            image.setContentDescription("첨부사진 크게 보기");
+            image.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
+            image.setClipToOutline(true);
+            image.setOnClickListener(view -> openPhoto(Uri.parse(photo)));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(92), dp(92));
+            params.rightMargin = dp(8);
+            photos.addView(image, params);
+        }
+        scroll.addView(photos);
+        return scroll;
     }
 
     private void confirmDelete(Assignment assignment, Dialog parentDialog) {
@@ -1511,15 +1762,12 @@ public class MainActivity extends Activity {
         actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(52), 1));
         Button delete = actionButton("삭제", color(R.color.danger), Color.WHITE);
         delete.setOnClickListener(view -> {
-            if (!canManagePublication(assignment)) return;
-            detachUnpublished(assignment);
             assignments.remove(assignment);
-            if (!savePublication(assignment, true)) {
+            if (!saveAssignments()) {
                 loadAssignments();
                 Toast.makeText(this, "삭제하지 못했어요", Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (!assignment.cloudId.isEmpty()) Toast.makeText(this, "공개 과제 삭제가 아직 끝나지 않았어요. ‘공개 범위’ 아래에서 확인해 주세요", Toast.LENGTH_LONG).show();
             refreshUi();
             confirm.dismiss();
             parentDialog.dismiss();
@@ -1534,7 +1782,10 @@ public class MainActivity extends Activity {
     }
 
     private void editAssignment(Assignment assignment) {
-        if (!canManagePublication(assignment)) return;
+        if (assignment.id != null && assignment.id.equals(editingAssignmentId)) {
+            showPage(FORM);
+            return;
+        }
         Runnable loadEditForm = () -> loadAssignmentIntoForm(assignment);
         if (hasDraftChanges() && (editingAssignmentId == null || !editingAssignmentId.equals(assignment.id))) {
             showDiscardDraftDialog(loadEditForm);
@@ -1546,7 +1797,6 @@ public class MainActivity extends Activity {
     private void loadAssignmentIntoForm(Assignment assignment) {
         editingAssignment = assignment;
         editingAssignmentId = assignment.id;
-        visibilitySpinner.setSelection(assignment.isPublic ? 1 : 0);
         titleInput.setText(assignment.title);
         detailInput.setText(assignment.detail);
         selectedPhotos.clear();
@@ -1558,15 +1808,9 @@ public class MainActivity extends Activity {
         selectedDueDate.setTimeInMillis(assignment.dueMillis);
         dueDateButton.setText(dateFormat.format(selectedDueDate.getTime()));
         setSpinnerValue(periodSpinner, assignment.period);
-        if (!setSpinnerValue(subjectSpinner, assignment.subject)) {
-            setSpinnerValue(subjectSpinner, "직접 입력");
-            customSubjectInput.setText(assignment.subject);
-            customSubjectInput.setVisibility(View.VISIBLE);
-        }
-        if (formBody != null) {
-            formBody.setVisibility(View.VISIBLE);
-            formToggleButton.setText("접기");
-        }
+        subjectInput.setText(assignment.subject);
+        subjectInput.setError(null);
+        showFormBody();
         updateFormMode();
         scrollTo(formSection);
         titleInput.requestFocus();
@@ -1594,23 +1838,28 @@ public class MainActivity extends Activity {
         TextView mainLabel = eyebrow("주요 화면");
         mainLabel.setPadding(0, dp(28), 0, dp(8));
         panel.addView(mainLabel);
+        panel.addView(sideMenuButton(R.drawable.ic_find, "내 수행평가 검색", dialog, this::openSearch));
         panel.addView(sideMenuButton(R.drawable.ic_week, "이번 주 수행평가", dialog, () -> scrollTo(weekSection)));
         panel.addView(sideMenuButton(R.drawable.ic_calendar, "캘린더 보기", dialog, () -> scrollTo(calendarSection)));
+        panel.addView(sideMenuButton(R.drawable.ic_group_outline, "내 그룹 · 그룹 일정", dialog,
+            () -> startActivity(new Intent(this, GroupActivity.class))));
 
-        TextView settingLabel = eyebrow("설정");
+        TextView settingLabel = eyebrow("과제 및 계정");
         settingLabel.setPadding(0, dp(24), 0, dp(8));
         panel.addView(settingLabel);
-        panel.addView(sideMenuButton(R.drawable.ic_assignment, "수행평가 등록", dialog, this::openFormAndScroll));
+        panel.addView(sideMenuButton(R.drawable.ic_add_outline, "수행평가 등록", dialog, this::openFormAndScroll));
         panel.addView(sideMenuButton(R.drawable.ic_notifications, "알림 설정", dialog, this::openReminderAndScroll));
-        panel.addView(sideMenuButton(R.drawable.ic_assignment, "공개 과제 가져오기", dialog, this::fetchAssignmentsFromFirestore));
 
 
         FirebaseUser account = firebaseAuth.getCurrentUser();
         boolean signedIn = account != null && !account.isAnonymous();
-        panel.addView(sideMenuButton(R.drawable.ic_assignment, signedIn ? "마이페이지" : "로그인", dialog,
+        panel.addView(sideMenuButton(R.drawable.ic_person, signedIn ? "마이페이지" : account != null ? "게스트 계정 관리" : "로그인", dialog,
             () -> startActivity(new android.content.Intent(this, signedIn ? MyPageActivity.class : AuthActivity.class))));
 
-        dialog.setContentView(panel);
+        ScrollView menuScroll = new ScrollView(this);
+        menuScroll.setFillViewport(true);
+        menuScroll.addView(panel);
+        dialog.setContentView(menuScroll);
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -1635,6 +1884,7 @@ public class MainActivity extends Activity {
 
     private Button sideMenuButton(int iconRes, String value, Dialog dialog, Runnable action) {
         Button button = new Button(this);
+        styleAppButton(button, dp(52));
         button.setText(value);
         button.setTextColor(color(R.color.text_primary));
         button.setTextSize(15);
@@ -1644,14 +1894,15 @@ public class MainActivity extends Activity {
         button.setPadding(dp(18), 0, dp(18), 0);
         button.setCompoundDrawablesWithIntrinsicBounds(tintedDrawable(iconRes, color(R.color.text_primary)), null, null, null);
         button.setCompoundDrawablePadding(dp(12));
-        button.setBackground(pill(color(R.color.surface_soft), 0));
+        button.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
+        PlannerUi.feedback(button);
         button.setOnClickListener(view -> {
             dialog.dismiss();
-            rootScrollView.postDelayed(action, 180);
+            rootScrollView.post(action);
         });
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(52)
+            ViewGroup.LayoutParams.WRAP_CONTENT
         );
         params.bottomMargin = dp(8);
         button.setLayoutParams(params);
@@ -1659,10 +1910,14 @@ public class MainActivity extends Activity {
     }
 
     private void openFormAndScroll() {
+        openNewAssignment(startOfToday());
+    }
+
+    private void openNewAssignment(Calendar due) {
         Runnable openNewForm = () -> {
             editingAssignment = null;
             editingAssignmentId = null;
-            clearForm();
+            clearForm(due);
             updateFormMode();
             showFormBody();
             scrollTo(formSection);
@@ -1677,14 +1932,13 @@ public class MainActivity extends Activity {
     private void showFormBody() {
         if (formBody != null) {
             formBody.setVisibility(View.VISIBLE);
-            formToggleButton.setText("접기");
+            updateDueDate();
         }
     }
 
     private void openReminderAndScroll() {
         if (reminderBody != null) {
             reminderBody.setVisibility(View.VISIBLE);
-            reminderToggleButton.setText("접기");
         }
         scrollTo(reminderSection);
     }
@@ -1693,7 +1947,16 @@ public class MainActivity extends Activity {
         if (target == null || rootScrollView == null) {
             return;
         }
-        rootScrollView.post(() -> rootScrollView.smoothScrollTo(0, Math.max(0, target.getTop() - dp(12))));
+        if (target == weekSection) {
+            filter = WEEK;
+            refreshWeek();
+            showPage(HOME);
+            rootScrollView.post(() -> {
+                if (page == HOME) rootScrollView.smoothScrollTo(0, Math.max(0, target.getTop() - dp(12)));
+            });
+        } else if (target == calendarSection) showPage(MONTH);
+        else if (target == formSection) showPage(FORM);
+        else if (target == reminderSection) showPage(REMINDERS);
     }
 
     private void openPhoto(Uri uri) {
@@ -1707,18 +1970,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void resetDueDate(Calendar due) {
+        selectedDueDate = (Calendar) due.clone();
+        initialDueMillis = selectedDueDate.getTimeInMillis();
+    }
+
     private void clearForm() {
+        clearForm(startOfToday());
+    }
+
+    private void clearForm(Calendar due) {
         titleInput.setText("");
         detailInput.setText("");
-        customSubjectInput.setText("");
-        customSubjectInput.setVisibility(View.GONE);
-        subjectSpinner.setSelection(0);
+        subjectInput.setText("");
+        subjectInput.setError(null);
         periodSpinner.setSelection(0);
-        visibilitySpinner.setSelection(0);
-        subjectErrorText.setVisibility(View.GONE);
         periodErrorText.setVisibility(View.GONE);
         selectedPhotos.clear();
-        selectedDueDate = startOfToday();
+        resetDueDate(due);
+        updateDueDate();
         refreshPhotoStatusText();
         refreshPhotoPreview();
     }
@@ -1752,7 +2022,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean hasDraftChanges() {
-        if (titleInput == null || detailInput == null || subjectSpinner == null || periodSpinner == null) {
+        if (titleInput == null || detailInput == null || subjectInput == null || periodSpinner == null) {
             return false;
         }
         if (editingAssignmentId != null) {
@@ -1761,27 +2031,23 @@ public class MainActivity extends Activity {
                 return true;
             }
             return !original.title.equals(titleInput.getText().toString().trim())
-                || original.isPublic != (visibilitySpinner.getSelectedItemPosition() == 1)
                 || !original.detail.equals(detailInput.getText().toString().trim())
                 || !original.subject.equals(currentSubjectFromForm())
                 || !original.period.equals(periodSpinner.getSelectedItem().toString())
                 || original.dueMillis != selectedDueDate.getTimeInMillis()
                 || !samePhotos(original.photos, selectedPhotos);
         }
-        boolean dueDateChanged = selectedDueDate != null && !sameDay(selectedDueDate.getTimeInMillis(), startOfToday().getTimeInMillis());
+        boolean dueDateChanged = selectedDueDate != null && !sameDay(selectedDueDate.getTimeInMillis(), initialDueMillis);
         return titleInput.getText().toString().trim().length() > 0
-            || visibilitySpinner.getSelectedItemPosition() != 0
             || detailInput.getText().toString().trim().length() > 0
-            || customSubjectInput.getText().toString().trim().length() > 0
-            || subjectSpinner.getSelectedItemPosition() != 0
+            || !currentSubjectFromForm().isEmpty()
             || periodSpinner.getSelectedItemPosition() != 0
             || !selectedPhotos.isEmpty()
             || dueDateChanged;
     }
 
     private String currentSubjectFromForm() {
-        String subject = subjectSpinner.getSelectedItem().toString();
-        return "직접 입력".equals(subject) ? customSubjectInput.getText().toString().trim() : subject;
+        return subjectInput.getText().toString().trim();
     }
 
     private boolean samePhotos(List<String> originalPhotos, List<Uri> currentPhotos) {
@@ -1826,13 +2092,12 @@ public class MainActivity extends Activity {
     }
 
     private void restoreTransientState(Bundle savedInstanceState) {
-        visibilitySpinner.setSelection(savedInstanceState.getInt("state_visibility", 0) == 1 ? 1 : 0);
         titleInput.setText(savedInstanceState.getString(STATE_TITLE, ""));
         detailInput.setText(savedInstanceState.getString(STATE_DETAIL, ""));
-        customSubjectInput.setText(savedInstanceState.getString(STATE_CUSTOM_SUBJECT, ""));
-        subjectSpinner.setSelection(clampSpinnerIndex(subjectSpinner, savedInstanceState.getInt(STATE_SUBJECT_INDEX, 0)));
+        subjectInput.setText(savedInstanceState.getString(STATE_CUSTOM_SUBJECT, ""));
         periodSpinner.setSelection(clampSpinnerIndex(periodSpinner, savedInstanceState.getInt(STATE_PERIOD_INDEX, 0)));
-        selectedDueDate.setTimeInMillis(savedInstanceState.getLong(STATE_DUE_MILLIS, startOfToday().getTimeInMillis()));
+        initialDueMillis = savedInstanceState.getLong(STATE_INITIAL_DUE, initialDueMillis);
+        selectedDueDate.setTimeInMillis(savedInstanceState.getLong(STATE_DUE_MILLIS, initialDueMillis));
         dueDateButton.setText(dateFormat.format(selectedDueDate.getTime()));
 
         selectedPhotos.clear();
@@ -1864,7 +2129,6 @@ public class MainActivity extends Activity {
         }
         if (savedInstanceState.getBoolean(STATE_REMINDER_VISIBLE, false) && reminderBody != null) {
             reminderBody.setVisibility(View.VISIBLE);
-            reminderToggleButton.setText("접기");
         }
     }
 
@@ -1904,13 +2168,20 @@ public class MainActivity extends Activity {
 
     private void refreshReminderSummary() {
         if (reminderSummary == null) return;
-        if (!prefs.getBoolean(ReminderScheduler.ENABLED, false)) {
-            reminderSummary.setText("알림이 꺼져 있어요. 날짜와 시간을 선택하고 ‘알림 켜기·저장’을 눌러 주세요.");
+        boolean enabled = prefs.getBoolean(ReminderScheduler.ENABLED, false);
+        reminderOff.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        reminderSave.setText(enabled ? "변경 저장" : "알림 켜기");
+        boolean allowed = enabled && ReminderScheduler.allowed(this);
+        reminderSummary.setBackground(roundRect(color(allowed ? R.color.completed : enabled ? R.color.butter_yellow : R.color.lavender_soft),0,dp(16)));
+        reminderSummary.setTextColor(color(allowed ? R.color.planner_done : R.color.text_primary));
+        reminderSummary.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (!enabled) {
+            reminderSummary.setText("알림 꺼짐\n마감일 기준과 시간을 선택해 주세요.");
             return;
         }
         String day = reminderDaySpinner.getItemAtPosition(clampSpinnerIndex(reminderDaySpinner, prefs.getInt(KEY_REMINDER_DAYS, 0))).toString();
         String time = prefs.getString(KEY_REMINDER_TIME, "시간 미선택");
-        if (!ReminderScheduler.allowed(this)) {
+        if (!allowed) {
             if (reminderSystemSettings != null && reminderMoreButton != null) {
                 reminderSystemSettings.setVisibility(View.VISIBLE);
                 reminderMoreButton.setText("추가 설정 접기");
@@ -1921,8 +2192,8 @@ public class MainActivity extends Activity {
         }
         long next = prefs.getLong(ReminderScheduler.PENDING, -1);
         reminderSummary.setText(day + " · " + time + " 알림 켜짐\n"
-            + (next > 0 ? "다음 알림: " + new SimpleDateFormat("M월 d일 HH:mm", Locale.KOREAN).format(new java.util.Date(next))
-                : "지금은 알림을 보낼 과제가 없어요.")
+            + (next > 0 ? "다음 개인 알림: " + new SimpleDateFormat("M월 d일 HH:mm", Locale.KOREAN).format(new java.util.Date(next))
+                : "예약된 개인 알림이 없어요.")
             + (ReminderScheduler.exact(this) ? "" : "\n절전 상태에서는 늦게 올 수 있어요. ‘추가 설정’에서 ‘정확한 시간 알림 허용’을 눌러 주세요."));
     }
 
@@ -1954,122 +2225,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void fetchAssignmentsFromFirestore() {
-        if (firestoreDb == null || firebaseAuth == null) {
-            Toast.makeText(this, "아직 연결을 준비 중이에요. 잠시 후 다시 시도해 주세요", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        FirebaseUser currentUser = firebaseAuth.getCurrentUser();
-        if (currentUser == null || currentUser.isAnonymous()) {
-            Toast.makeText(this, "로그인 후 공개 과제를 가져올 수 있어요", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        Toast.makeText(this, "공개 과제를 가져오는 중입니다", Toast.LENGTH_SHORT).show();
-        fetchRootAssignmentsFromFirestore();
-    }
-
-    private void fetchRootAssignmentsFromFirestore() {
-        firestoreDb.collection(FIRESTORE_ASSIGNMENTS_COLLECTION).whereEqualTo("visibility", "public")
-            .get(com.google.firebase.firestore.Source.SERVER)
-            .addOnSuccessListener(querySnapshot -> {
-                if (isDestroyed() || isFinishing()) return;
-                if (querySnapshot.isEmpty()) {
-                    Toast.makeText(this, "아직 공개된 수행평가가 없어요", Toast.LENGTH_SHORT).show();
-                } else mergeFirestoreAssignments(querySnapshot, "공개 과제");
-            })
-            .addOnFailureListener(exception -> {
-                if (!isDestroyed() && !isFinishing()) Toast.makeText(this, "공개 과제를 가져오지 못했습니다", Toast.LENGTH_SHORT).show();
-            });
-    }
-
-    private void mergeFirestoreAssignments(QuerySnapshot querySnapshot, String sourceLabel) {
-        Map<String, Assignment> localById = new HashMap<>();
-        for (Assignment local : assignments) {
-            if (!local.cloudId.isEmpty()) {
-                localById.put(local.cloudId, local);
-            }
-        }
-
-        int added = 0;
-        int updated = 0;
-        for (DocumentSnapshot document : querySnapshot.getDocuments()) {
-            Assignment remote = assignmentFromDocument(document);
-            if (AssignmentSync.get(this).hasPending(document.getId())) continue;
-            if (remote.title.isEmpty()) {
-                continue;
-            }
-            Assignment local = localById.get(remote.cloudId);
-            if (local == null) {
-                assignments.add(remote);
-                localById.put(remote.cloudId, remote);
-                added++;
-            } else {
-                if (local.isPublic) copyAssignment(remote, local);
-                updated++;
-            }
-        }
-
-        saveAssignments();
-        refreshUi();
-        Toast.makeText(this, sourceLabel + " " + added + "개를 추가하고 " + updated + "개를 업데이트했어요", Toast.LENGTH_SHORT).show();
-    }
-
-    private Assignment assignmentFromDocument(DocumentSnapshot document) {
-        Assignment assignment = new Assignment();
-        assignment.id = "cloud-" + document.getId();
-        assignment.cloudId = document.getId();
-        assignment.ownerUid = safeString(document.getString("ownerUid"));
-        assignment.isPublic = true;
-        assignment.title = safeString(document.getString("title"));
-        assignment.subject = safeString(document.getString("subject"));
-        assignment.detail = safeString(document.getString("detail"));
-        assignment.period = safeString(document.getString("period"));
-        if (assignment.period.isEmpty()) {
-            assignment.period = "1교시";
-        }
-        assignment.dueMillis = readDueMillis(document);
-        Boolean complete = document.getBoolean("complete");
-        assignment.complete = complete != null && complete;
-
-        return assignment;
-    }
-
-    private long readDueMillis(DocumentSnapshot document) {
-        Object dueMillis = document.get("dueMillis");
-        if (dueMillis instanceof Number) {
-            return ((Number) dueMillis).longValue();
-        }
-        if (dueMillis instanceof Timestamp) {
-            return ((Timestamp) dueMillis).toDate().getTime();
-        }
-
-        Object dueDate = document.get("dueDate");
-        if (dueDate instanceof Number) {
-            return ((Number) dueDate).longValue();
-        }
-        if (dueDate instanceof Timestamp) {
-            return ((Timestamp) dueDate).toDate().getTime();
-        }
-        return startOfToday().getTimeInMillis();
-    }
-
-    private void copyAssignment(Assignment source, Assignment target) {
-        // Keep the local ID (draft references) and device-only photos stable on refresh.
-        target.cloudId = source.cloudId;
-        target.ownerUid = source.ownerUid;
-        target.isPublic = source.isPublic;
-        target.title = source.title;
-        target.subject = source.subject;
-        target.detail = source.detail;
-        target.period = source.period;
-        target.dueMillis = source.dueMillis;
-        target.complete = source.complete;
-    }
-
-    private String safeString(String value) {
-        return value == null ? "" : value;
-    }
-
     private void loadAssignments() {
         assignments.clear();
         try {
@@ -2082,54 +2237,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveAssignments() {
-        JSONArray array = new JSONArray();
-        for (Assignment assignment : assignments) {
-            array.put(assignment.toJson());
-        }
-        prefs.edit().putString(KEY_ASSIGNMENTS, array.toString()).apply();
-        ReminderScheduler.reschedule(this);
-    }
-
-    private boolean ownsPublication(Assignment assignment) {
-        FirebaseUser user = firebaseAuth.getCurrentUser();
-        return user != null && !user.isAnonymous() && user.getUid().equals(assignment.ownerUid);
-    }
-
-    private boolean canManagePublication(Assignment assignment) {
-        if (isLocalOnly(assignment) || ownsPublication(assignment)) return true;
-        Toast.makeText(this, "공개 과제를 등록한 계정으로 로그인해 주세요", Toast.LENGTH_LONG).show();
-        return false;
-    }
-
-    private boolean savePublication(Assignment changed, boolean deleting) {
-        Map<String, Object> payload = null;
-        if (changed.isPublic && !deleting) {
-            try {
-                payload = AssignmentPublication.fields(changed.cloudId, changed.ownerUid, changed.title,
-                    changed.subject, changed.period, changed.detail, changed.dueMillis, changed.complete);
-            } catch (IllegalArgumentException error) { return false; }
-        }
+    private boolean saveAssignments() {
         JSONArray array = new JSONArray();
         for (Assignment item : assignments) array.put(item.toJson());
-        AssignmentSync sync = AssignmentSync.get(this);
-        if (!sync.save(array, changed.cloudId, changed.ownerUid, payload)) return false;
+        if (!prefs.edit().putString(KEY_ASSIGNMENTS, array.toString()).commit()) return false;
         ReminderScheduler.reschedule(this);
-        sync.retry();
         return true;
-    }
-
-    private boolean isLocalOnly(Assignment assignment) {
-        return assignment.cloudId.isEmpty() || (!assignment.isPublic
-            && !AssignmentSync.get(this).hasPending(assignment.cloudId));
-    }
-
-    private void detachUnpublished(Assignment assignment) {
-        // A private conversion has become purely local only after deletion acknowledgement.
-        if (!assignment.isPublic && isLocalOnly(assignment)) {
-            assignment.cloudId = "";
-            assignment.ownerUid = "";
-        }
     }
 
     private String dDayText(long dueMillis) {
@@ -2175,69 +2288,7 @@ public class MainActivity extends Activity {
     }
 
     private HolidayInfo holidayInfo(Calendar day) {
-        int year = day.get(Calendar.YEAR);
-        int month = day.get(Calendar.MONTH) + 1;
-        int date = day.get(Calendar.DAY_OF_MONTH);
-
-        if (month == 1 && date == 1) return new HolidayInfo("신정");
-        if (month == 3 && date == 1) return new HolidayInfo("삼일절");
-        if (month == 5 && date == 5) return new HolidayInfo("어린이날");
-        if (month == 6 && date == 6) return new HolidayInfo("현충일");
-        if (month == 7 && date == 17) return new HolidayInfo("제헌절");
-        if (month == 8 && date == 15) return new HolidayInfo("광복절");
-        if (month == 10 && date == 3) return new HolidayInfo("개천절");
-        if (month == 10 && date == 9) return new HolidayInfo("한글날");
-        if (month == 12 && date == 25) return new HolidayInfo("성탄절");
-
-        String fixedKey = String.format(Locale.US, "%04d-%02d-%02d", year, month, date);
-        switch (fixedKey) {
-            case "2025-01-28": return new HolidayInfo("설연휴");
-            case "2025-01-29": return new HolidayInfo("설날");
-            case "2025-01-30": return new HolidayInfo("설연휴");
-            case "2025-03-03": return new HolidayInfo("대체");
-            case "2025-05-06": return new HolidayInfo("대체");
-            case "2025-10-05": return new HolidayInfo("추석연휴");
-            case "2025-10-06": return new HolidayInfo("추석");
-            case "2025-10-07": return new HolidayInfo("추석연휴");
-            case "2025-10-08": return new HolidayInfo("대체");
-
-            case "2026-02-16": return new HolidayInfo("설연휴");
-            case "2026-02-17": return new HolidayInfo("설날");
-            case "2026-02-18": return new HolidayInfo("설연휴");
-            case "2026-03-02": return new HolidayInfo("대체");
-            case "2026-05-24": return new HolidayInfo("부처님");
-            case "2026-05-25": return new HolidayInfo("대체");
-            case "2026-06-03": return new HolidayInfo("지방선거");
-            case "2026-08-17": return new HolidayInfo("대체");
-            case "2026-09-24": return new HolidayInfo("추석연휴");
-            case "2026-09-25": return new HolidayInfo("추석");
-            case "2026-09-26": return new HolidayInfo("추석연휴");
-            case "2026-10-05": return new HolidayInfo("대체");
-
-            case "2027-02-06": return new HolidayInfo("설연휴");
-            case "2027-02-07": return new HolidayInfo("설날");
-            case "2027-02-08": return new HolidayInfo("설연휴");
-            case "2027-02-09": return new HolidayInfo("대체");
-            case "2027-05-13": return new HolidayInfo("부처님");
-            case "2027-06-07": return new HolidayInfo("대체");
-            case "2027-08-16": return new HolidayInfo("대체");
-            case "2027-09-14": return new HolidayInfo("추석연휴");
-            case "2027-09-15": return new HolidayInfo("추석");
-            case "2027-09-16": return new HolidayInfo("추석연휴");
-            case "2027-10-04": return new HolidayInfo("대체");
-            case "2027-10-11": return new HolidayInfo("대체");
-            case "2027-12-27": return new HolidayInfo("대체");
-
-            case "2028-01-25": return new HolidayInfo("설연휴");
-            case "2028-01-26": return new HolidayInfo("설날");
-            case "2028-01-27": return new HolidayInfo("설연휴");
-            case "2028-05-02": return new HolidayInfo("부처님");
-            case "2028-10-02": return new HolidayInfo("추석연휴");
-            case "2028-10-03": return new HolidayInfo("추석");
-            case "2028-10-04": return new HolidayInfo("추석연휴");
-            case "2028-10-05": return new HolidayInfo("대체");
-            default: return null;
-        }
+        return HolidayInfo.forDay(day);
     }
 
     private boolean setSpinnerValue(Spinner spinner, String value) {
@@ -2259,42 +2310,10 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(20), dp(20), dp(20), dp(20));
         card.setBackground(roundRect(backgroundColor, strokeColor, dp(24)));
-        card.setElevation(dp(1));
+        card.setElevation(0);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(14);
         card.setLayoutParams(params);
-        return card;
-    }
-
-    private View quickActionCard(int iconRes, String titleValue, String description, int backgroundColor, int foregroundColor, Runnable action) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackground(roundRect(backgroundColor, backgroundColor == color(R.color.surface_primary) ? color(R.color.outline) : 0, dp(24)));
-        card.setElevation(dp(1));
-        card.setClickable(true);
-        card.setFocusable(true);
-        card.setContentDescription(titleValue + ", " + description);
-
-        ImageView icon = new ImageView(this);
-        icon.setImageDrawable(tintedDrawable(iconRes, foregroundColor));
-        icon.setPadding(dp(10), dp(10), dp(10), dp(10));
-        int iconSurface = foregroundColor == Color.WHITE ? 0x33FFFFFF : 0x22FFFFFF;
-        if (backgroundColor == color(R.color.surface_primary)) {
-            iconSurface = color(R.color.lavender_soft);
-        }
-        icon.setBackground(circle(iconSurface));
-        card.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        View spacer = new View(this);
-        card.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
-        TextView title = text(titleValue, 16, foregroundColor, Typeface.BOLD);
-        card.addView(title);
-        TextView subtitle = text(description, 12, foregroundColor == Color.WHITE ? 0xCCFFFFFF : color(R.color.text_secondary), Typeface.NORMAL);
-        subtitle.setPadding(0, dp(4), 0, 0);
-        subtitle.setMaxLines(1);
-        card.addView(subtitle);
-        card.setOnClickListener(view -> action.run());
         return card;
     }
 
@@ -2336,6 +2355,8 @@ public class MainActivity extends Activity {
 
     private EditText editText(String hint) {
         EditText input = new EditText(this);
+        input.setId(View.generateViewId());
+        input.setSaveEnabled(false);
         input.setHint(hint);
         input.setTextSize(16);
         input.setTextColor(color(R.color.text_primary));
@@ -2343,7 +2364,7 @@ public class MainActivity extends Activity {
         input.setSingleLine(false);
         input.setMinHeight(dp(52));
         input.setPadding(dp(16), dp(10), dp(16), dp(10));
-        input.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
+        PlannerUi.field(input, R.color.surface_soft);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(8);
         input.setLayoutParams(params);
@@ -2356,7 +2377,14 @@ public class MainActivity extends Activity {
         spinner.setAdapter(adapter);
         spinner.setMinimumHeight(dp(52));
         spinner.setPadding(dp(8), 0, dp(8), 0);
-        spinner.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
+        android.graphics.drawable.LayerDrawable field = new android.graphics.drawable.LayerDrawable(new Drawable[]{
+            roundRect(color(R.color.surface_soft), 0, dp(16)),
+            tintedDrawable(R.drawable.ic_expand_more_outline, color(R.color.text_secondary))
+        });
+        field.setLayerGravity(1, Gravity.END | Gravity.CENTER_VERTICAL);
+        field.setLayerInsetRight(1, dp(10));
+        spinner.setBackground(field);
+        spinner.setPadding(dp(4), 0, dp(34), 0);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(8);
         spinner.setLayoutParams(params);
@@ -2370,7 +2398,8 @@ public class MainActivity extends Activity {
         button.setTextSize(16);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         styleAppButton(button, dp(52));
-        button.setBackground(pill(color(R.color.charcoal), 0));
+        button.setBackground(pill(color(R.color.planner_accent), 0));
+        PlannerUi.feedback(button);
         return button;
     }
 
@@ -2382,12 +2411,14 @@ public class MainActivity extends Activity {
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         styleAppButton(button, dp(50));
         button.setBackground(pill(color(R.color.surface_soft), 0));
+        PlannerUi.feedback(button);
         return button;
     }
 
     private Button outlinedButton(String value) {
         Button button = secondaryButton(value);
         button.setBackground(pill(color(R.color.surface_primary), color(R.color.outline)));
+        PlannerUi.feedback(button);
         return button;
     }
 
@@ -2409,48 +2440,21 @@ public class MainActivity extends Activity {
         button.setMinimumWidth(dp(48));
         button.setMinimumHeight(dp(48));
         button.setBackground(circle(backgroundColor));
+        PlannerUi.feedback(button);
         button.setElevation(dp(1));
         return button;
     }
 
-    private TextView photoRemoveButton() {
-        TextView button = new TextView(this);
-        button.setText("×");
-        button.setTextSize(16);
-        button.setTextColor(Color.WHITE);
-        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        button.setGravity(Gravity.CENTER);
-        button.setIncludeFontPadding(false);
-        button.setContentDescription("첨부사진 삭제");
-        button.setMinimumWidth(0);
-        button.setMinimumHeight(0);
-        button.setClickable(true);
-        button.setFocusable(true);
-        button.setBackground(circle(color(R.color.danger)));
-        button.setElevation(dp(1));
-        return button;
-    }
-
-    private TextView closeIconButton(String description, int backgroundColor, int iconColor) {
-        TextView button = new TextView(this);
-        button.setText("×");
-        button.setTextSize(20);
-        button.setTextColor(iconColor);
-        button.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        button.setGravity(Gravity.CENTER);
-        button.setIncludeFontPadding(false);
-        button.setContentDescription(description);
-        button.setMinimumWidth(0);
-        button.setMinimumHeight(0);
-        button.setClickable(true);
-        button.setFocusable(true);
+    private ImageView closeVisual(int backgroundColor, int iconColor) {
+        ImageView button = new ImageView(this);
+        button.setImageDrawable(tintedDrawable(R.drawable.ic_close,iconColor));
+        button.setPadding(dp(5),dp(5),dp(5),dp(5));
         button.setBackground(circle(backgroundColor));
-        button.setElevation(dp(1));
         return button;
     }
 
     private FrameLayout closeButtonTarget(String description, int backgroundColor, int iconColor) {
-        return iconTouchTarget(closeIconButton(description, backgroundColor, iconColor), dp(34), description);
+        return iconTouchTarget(closeVisual(backgroundColor, iconColor), dp(30), description);
     }
 
     private FrameLayout iconTouchTarget(View visual, int visualSize, String description) {
@@ -2476,6 +2480,7 @@ public class MainActivity extends Activity {
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         styleAppButton(button, dp(52));
         button.setBackground(pill(backgroundColor, 0));
+        PlannerUi.feedback(button);
         return button;
     }
 
@@ -2495,6 +2500,8 @@ public class MainActivity extends Activity {
     private LinearLayout row() {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        // Buttons may have different font sizes or line counts on a narrow phone.
+        row.setBaselineAligned(false);
         return row;
     }
 
@@ -2504,15 +2511,6 @@ public class MainActivity extends Activity {
         params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
         params.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
         params.setMargins(0, 0, 0, 0);
-        return params;
-    }
-
-    private GridLayout.LayoutParams quickActionParams(int leftMargin, int topMargin) {
-        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
-        params.width = 0;
-        params.height = dp(148);
-        params.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-        params.setMargins(leftMargin, topMargin, 0, 0);
         return params;
     }
 
@@ -2604,7 +2602,9 @@ public class MainActivity extends Activity {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int cappedHeightSpec = MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST);
+            int bound = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED ? maxHeight
+                : Math.min(maxHeight, MeasureSpec.getSize(heightMeasureSpec));
+            int cappedHeightSpec = MeasureSpec.makeMeasureSpec(bound, MeasureSpec.AT_MOST);
             super.onMeasure(widthMeasureSpec, cappedHeightSpec);
         }
     }
@@ -2617,10 +2617,6 @@ public class MainActivity extends Activity {
         String period = "1교시";
         long dueMillis;
         boolean complete;
-        // Additive fields: legacy JSON without these remains private and is never uploaded.
-        boolean isPublic;
-        String cloudId = "";
-        String ownerUid = "";
         final List<String> photos = new ArrayList<>();
 
         JSONObject toJson() {
@@ -2633,9 +2629,9 @@ public class MainActivity extends Activity {
                 object.put("period", period);
                 object.put("dueMillis", dueMillis);
                 object.put("complete", complete);
-                object.put("visibility", isPublic ? "public" : "private");
-                object.put("cloudId", cloudId);
-                object.put("ownerUid", ownerUid);
+                object.put("visibility", "private");
+                object.put("cloudId", "");
+                object.put("ownerUid", "");
                 JSONArray photoArray = new JSONArray();
                 for (String photo : photos) {
                     photoArray.put(photo);
@@ -2655,9 +2651,6 @@ public class MainActivity extends Activity {
             assignment.period = object.optString("period", "1교시");
             assignment.dueMillis = object.optLong("dueMillis", System.currentTimeMillis());
             assignment.complete = object.optBoolean("complete", false);
-            assignment.isPublic = "public".equals(object.optString("visibility", "private"));
-            assignment.cloudId = object.optString("cloudId", "");
-            assignment.ownerUid = object.optString("ownerUid", "");
             JSONArray photoArray = object.optJSONArray("photos");
             if (photoArray != null) {
                 for (int i = 0; i < photoArray.length(); i++) {
@@ -2665,14 +2658,6 @@ public class MainActivity extends Activity {
                 }
             }
             return assignment;
-        }
-    }
-
-    private static class HolidayInfo {
-        final String shortName;
-
-        HolidayInfo(String shortName) {
-            this.shortName = shortName;
         }
     }
 }

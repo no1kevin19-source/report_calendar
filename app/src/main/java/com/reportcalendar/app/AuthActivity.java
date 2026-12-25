@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.net.Uri;
 import android.graphics.Typeface;
 import android.graphics.Color;
-import android.graphics.drawable.StateListDrawable;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.os.Bundle;
@@ -32,6 +31,8 @@ public class AuthActivity extends Activity {
     private EditText email, password, confirm;
     private TextView status;
     private boolean registering, resumed, navigating;
+    private boolean openingGuest;
+    private boolean renderedGuest;
     private long renderedResult = -1, googleRequest;
     private CancellationSignal picker;
     private AlertDialog dialog;
@@ -47,6 +48,10 @@ public class AuthActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         flow = AuthController.get(this);
+        openingGuest = saved != null ? saved.getBoolean("openingGuest") :
+            getIntent().getBooleanExtra("startGuest", false) ||
+            (flow.state.busy && "guest".equals(flow.state.kind));
+        if (openingGuest && saved == null && flow.auth.getCurrentUser() == null) flow.signInGuest();
         registering = saved != null && saved.getBoolean("registering");
         if (flow.state.busy && "register".equals(flow.state.kind)) registering = true;
         if (flow.state.accountCreated && "register".equals(flow.state.kind)) registering = false;
@@ -75,6 +80,7 @@ public class AuthActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("registering", registering);
+        out.putBoolean("openingGuest", openingGuest);
         out.putLong("renderedResult", renderedResult);
         if (email != null) out.putString("email", email.getText().toString());
         rememberProfileDraft();
@@ -90,6 +96,13 @@ public class AuthActivity extends Activity {
         FirebaseUser user = flow.auth.getCurrentUser();
         // Email verification gates profile writes, not access to My Page.
         boolean signedIn = user != null && !user.isAnonymous();
+        if (openingGuest && !flow.state.busy) {
+            openingGuest = false;
+            if (user != null && user.isAnonymous()) {
+                openGuestGroups(true);
+                return;
+            }
+        }
         if (!flow.state.busy && isMyPage() != signedIn) {
             navigating = true;
             startActivity(new Intent(this, signedIn ? MyPageActivity.class : AuthActivity.class));
@@ -98,7 +111,7 @@ public class AuthActivity extends Activity {
         }
         if (!flow.state.busy && renderedResult != flow.state.id) {
             renderedResult = flow.state.id;
-            if (isMyPage()) render();
+            if (isMyPage() || renderedGuest != (user != null && user.isAnonymous())) render();
             else if ("register".equals(flow.state.kind) && flow.state.accountCreated) {
                 registering = false; render();
                 email.setText(flow.state.email);
@@ -154,16 +167,17 @@ public class AuthActivity extends Activity {
         toolbar.addView(appTitle);
         content.addView(toolbar);
         FirebaseUser user = flow.auth.getCurrentUser();
+        renderedGuest = user != null && user.isAnonymous();
         if (isMyPage() && user != null && !user.isAnonymous()) {
             if (!user.getUid().equals(profileUid)) { profileEditing = false; profileUid = user.getUid(); }
-            heading("마이페이지", "내 정보와 계정을 한곳에서 관리해요.");
+            heading("마이페이지", "프로필과 로그인 정보를 관리하세요.");
             LinearLayout hero = new LinearLayout(this);
             hero.setOrientation(LinearLayout.VERTICAL); hero.setGravity(Gravity.CENTER_HORIZONTAL);
-            hero.setPadding(dp(20), dp(24), dp(20), dp(20));
+            hero.setPadding(dp(16), dp(16), dp(16), dp(16));
             hero.setBackground(shape(getColor(R.color.account_soft), 24, 0));
             ImageView avatar = avatarView();
             ProfilePhotos.show(this, avatar, ProfilePhotos.get(this, user.getUid()));
-            hero.addView(avatar, new LinearLayout.LayoutParams(dp(88), dp(88)));
+            hero.addView(avatar, new LinearLayout.LayoutParams(dp(72), dp(72)));
             TextView name = new TextView(this);
             name.setText(user.getDisplayName() == null || user.getDisplayName().trim().isEmpty() ? "이름을 설정해 주세요" : user.getDisplayName());
             name.setTextSize(22); name.setTypeface(null, Typeface.BOLD); name.setGravity(Gravity.CENTER);
@@ -176,20 +190,27 @@ public class AuthActivity extends Activity {
             badge.setPadding(dp(12),dp(8),dp(12),dp(8)); badge.setBackground(shape(Color.WHITE,20,0));
             LinearLayout.LayoutParams badgeParams=new LinearLayout.LayoutParams(-2,-2); badgeParams.topMargin=dp(14);
             hero.addView(badge,badgeParams); content.addView(hero);
-            button("프로필 편집", false, () -> {
+            button(profileEditing ? "프로필 편집 닫기" : "프로필 편집", false, () -> {
                 if (!profileEditing) {
                     profileNameDraft = user.getDisplayName() == null ? "" : user.getDisplayName();
                     profilePhotoDraft = ProfilePhotos.get(this, user.getUid()); profileEditing = true;
                 } else profileEditing = false;
                 render(); syncUi();
             });
-            if (profileEditing) buildProfileEditor(user);
+            if (profileEditing) {
+                buildProfileEditor(user);
+                profileName.post(() -> {
+                    if (profileEditing && profileName != null && profileName.isAttachedToWindow())
+                        scroll.smoothScrollTo(0, Math.max(0, profileName.getTop()-dp(158)));
+                });
+            }
             status = notice();
+            if (profileEditing) { setContentView(scroll); return; }
             label("계정 보안", 14).setTextColor(getColor(R.color.account_accent));
             if (!user.isEmailVerified()) {
                 menuRow("인증 메일 다시 보내기", "메일함에서 인증 링크를 확인해 주세요", R.drawable.ic_notifications, flow::sendVerification, false);
             }
-            menuRow("인증 완료 확인", "메일에서 인증한 뒤 눌러 주세요", R.drawable.ic_person, flow::checkVerification, false);
+            menuRow("인증 완료 확인", user.isEmailVerified() ? "이메일 인증 상태 다시 확인" : "메일에서 인증한 뒤 눌러 주세요", R.drawable.ic_person, flow::checkVerification, false);
             if (hasProvider(user, "password")) menuRow("비밀번호 재설정", "이메일로 재설정 링크 받기", R.drawable.ic_assignment, () -> flow.resetPassword(user.getEmail()), false);
             else label("Google 계정의 비밀번호는 Google 계정 설정에서 변경할 수 있어요.", 14);
             label("계정 관리", 14).setTextColor(getColor(R.color.account_accent));
@@ -200,35 +221,79 @@ public class AuthActivity extends Activity {
             menuRow("계정 삭제", "본인 확인 후 계정 삭제", R.drawable.ic_close, () -> confirmAccountDeletion(user), true);
             if (!flow.pendingDeletionUid().isEmpty()) button("계정 삭제 상태 확인", false, flow::reconcileDeletion);
         } else {
-            TextView mark = label("D", 24); mark.setTypeface(null,Typeface.BOLD);
-            mark.setGravity(Gravity.CENTER); mark.setTextColor(getColor(R.color.account_accent));
-            mark.setBackground(shape(getColor(R.color.account_soft),18,0));
-            LinearLayout.LayoutParams markParams=new LinearLayout.LayoutParams(dp(56),dp(56)); markParams.topMargin=dp(24); markParams.bottomMargin=dp(16); mark.setLayoutParams(markParams);
-            heading(registering ? "계정 만들기" : "로그인", registering ? "내 일정 관리를 시작해 보세요." : "반가워요. 내 일정 관리를 이어가세요.");
+            if (renderedGuest && !registering) {
+                heading("게스트", "이 기기에서만 사용할 수 있어요. 앱을 삭제하거나 계정을 바꾸면 그룹에 다시 참여해야 할 수 있어요.");
+                button("내 그룹 보기", true, () -> openGuestGroups(false));
+                button("게스트 로그아웃", false, () -> confirmGuestSwitch(flow::signOut, "로그아웃"));
+                label("회원으로 로그인", 18).setTypeface(null, Typeface.BOLD);
+            } else {
+                heading(registering ? "계정 만들기" : "로그인", registering ? "내 일정 관리를 시작해 보세요." : "초대 코드가 있다면 가입 없이 참여할 수 있어요.");
+                if (!registering) button("회원가입 없이 시작하기", false, () -> {
+                    openingGuest = true;
+                    flow.signInGuest();
+                });
+            }
             email = field("이메일", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
             password = field("비밀번호", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             if (registering) confirm = field("비밀번호 확인", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            if (registering) password.setHint("6자 이상");
+            addPasswordToggle();
+            EditText last = registering ? confirm : password;
+            last.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            last.setOnEditorActionListener((v, action, event) -> {
+                if (action != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) return false;
+                submitEmail();
+                return true;
+            });
             status = notice();
             button(registering ? "회원가입" : "이메일로 로그인", true, this::submitEmail);
             if (!registering) {
                 TextView separator=label("또는",14); separator.setGravity(Gravity.CENTER); separator.setTextColor(getColor(R.color.account_muted));
-                button("Google 계정으로 로그인", false, () -> signInGoogle(false));
+                button("Google 계정으로 로그인", false, () -> confirmGuestSwitch(() -> signInGoogle(false), "계속하기"));
             }
-            button(registering ? "이미 계정이 있어요 · 로그인" : "이메일로 회원가입", false, () -> {
+            textAction(registering ? "이미 계정이 있어요 · 로그인" : "이메일로 회원가입", () -> {
                 String address = email.getText().toString();
                 registering = !registering; render(); email.setText(address); syncUi();
             });
-            button("비밀번호 재설정", false, () -> {
+            if (!registering) textAction("비밀번호 재설정", () -> {
                 if (validEmail()) flow.resetPassword(email.getText().toString().trim());
             });
             if (!flow.pendingDeletionUid().isEmpty()) button("계정 삭제 상태 확인", false, flow::reconcileDeletion);
-            label("다른 사람이 공개한 과제는 메뉴의 ‘공개 과제 가져오기’에서 볼 수 있어요.", 14);
         }
         setContentView(scroll);
     }
 
     private void rememberProfileDraft() {
         if (profileEditing && profileName != null) profileNameDraft = profileName.getText().toString();
+    }
+    private void addPasswordToggle() {
+        CheckBox toggle = new CheckBox(this);
+        toggle.setText("비밀번호 표시");
+        toggle.setTextColor(getColor(R.color.text_secondary));
+        toggle.setTextSize(14);
+        toggle.setMinHeight(dp(48));
+        toggle.setSaveEnabled(false);
+        toggle.setOnCheckedChangeListener((v, checked) -> {
+            for (EditText input : new EditText[]{password,confirm}) {
+                if (input == null) continue;
+                int cursor = input.getSelectionStart();
+                input.setTransformationMethod(checked ? null : android.text.method.PasswordTransformationMethod.getInstance());
+                input.setSelection(Math.max(0,cursor));
+            }
+        });
+        content.addView(toggle);
+        controls.add(toggle);
+    }
+    private void textAction(String name, Runnable action) {
+        TextView link = label(name,14);
+        link.setMinHeight(dp(48));
+        link.setGravity(Gravity.CENTER);
+        link.setTextColor(getColor(R.color.planner_accent));
+        link.setBackground(shape(Color.WHITE,14,0));
+        link.setFocusable(true);
+        link.setOnClickListener(v -> action.run());
+        PlannerUi.feedback(link);
+        controls.add(link);
     }
     private void buildProfileEditor(FirebaseUser user) {
         label("프로필 설정",20).setTypeface(null,Typeface.BOLD);
@@ -286,7 +351,19 @@ public class AuthActivity extends Activity {
         password.setText("");
         if (confirm != null) confirm.setText("");
         if (registering) flow.register(address, secret);
-        else flow.signIn(address, secret);
+        else confirmGuestSwitch(() -> flow.signIn(address, secret), "로그인");
+    }
+    private void openGuestGroups(boolean join) {
+        navigating = true;
+        startActivity(new Intent(this, GroupActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra("openJoin", join));
+        finish();
+    }
+    private void confirmGuestSwitch(Runnable action, String title) {
+        if (!GroupStore.guest()) { action.run(); return; }
+        dialog = new AlertDialog.Builder(this).setTitle(title + " 전에 확인해 주세요")
+            .setMessage("로그아웃하거나 다른 계정으로 바꾸면 이 게스트 계정으로 돌아올 수 없어요. 그룹에 다시 참여하려면 새 초대 코드가 필요해요. 휴대폰의 개인 일정은 그대로 남아요.")
+            .setNegativeButton("취소", null).setPositiveButton(title, (d,w) -> action.run()).show();
     }
     private boolean hasProvider(FirebaseUser user, String name) {
         for (UserInfo provider : user.getProviderData()) if (name.equals(provider.getProviderId())) return true;
@@ -294,9 +371,29 @@ public class AuthActivity extends Activity {
     }
     private void confirmAccountDeletion(FirebaseUser user) {
         if (flow.state.busy) return;
+        AlertDialog loading = new AlertDialog.Builder(this).setMessage("삭제할 그룹을 확인하고 있어요.")
+            .setNegativeButton("취소", null).show();
+        dialog = loading;
+        AccountCleanup.preview(user.getUid()).addOnCompleteListener(result -> {
+            if (isFinishing() || isDestroyed() || !loading.isShowing()) return;
+            loading.dismiss();
+            if (!resumed) return;
+            if (!result.isSuccessful() || !user.getUid().equals(GroupStore.uid())) {
+                Toast.makeText(this,"그룹을 확인하지 못해 삭제를 시작하지 않았어요. 연결 후 다시 시도해 주세요.",Toast.LENGTH_LONG).show();
+                return;
+            }
+            showDeletionWarning(user, result.getResult());
+        });
+    }
+    private void showDeletionWarning(FirebaseUser user, java.util.Map<String,String> owned) {
+        StringBuilder warning = new StringBuilder("내가 그룹장인 그룹 ").append(owned.size())
+            .append("개와 그 안의 일정이 모든 멤버에게서 사라져요. 되돌릴 수 없어요.");
+        for (String name : owned.values()) warning.append("\n• ").append(name);
+        warning.append("\n\n다른 그룹에서는 탈퇴하고 이전 공개 과제, 프로필, 계정을 삭제해요. 휴대폰의 개인 과제는 남아요. 도중에 중단해도 이미 삭제된 데이터는 복구할 수 없어요.");
         dialog = new AlertDialog.Builder(this).setTitle("계정을 삭제할까요?")
-            .setMessage("본인 확인 후 계정과 내 정보를 삭제해요. 휴대폰에 저장한 수행평가는 남아요. 인터넷에 연결해 주세요.")
+            .setMessage(warning.toString())
             .setNegativeButton("취소", null).setPositiveButton("본인 인증 후 삭제", (d, w) -> {
+                flow.confirmGroups(user.getUid(), owned);
                 if (hasProvider(user, "password") && hasProvider(user, "google.com")) {
                     dialog = new AlertDialog.Builder(this).setTitle("본인 확인 방법")
                         .setItems(new String[]{"비밀번호 확인", "Google 계정 확인"}, (choice, index) -> {
@@ -365,10 +462,10 @@ public class AuthActivity extends Activity {
     }
     private void heading(String title, String subtitle) {
         TextView heading = label(title, 28); heading.setTypeface(null, Typeface.BOLD);
-        heading.setPadding(0, dp(20), 0, dp(4));
+        heading.setPadding(0, dp(12), 0, dp(4));
         TextView caption = label(subtitle, 15);
         caption.setTextColor(getColor(R.color.account_muted));
-        caption.setPadding(0, dp(4), 0, dp(24));
+        caption.setPadding(0, dp(4), 0, dp(12));
     }
     private TextView notice() {
         TextView view = label("", 14);
@@ -447,10 +544,7 @@ public class AuthActivity extends Activity {
         view.setSaveEnabled(false);
         view.setTextColor(getColor(R.color.text_primary));
         view.setPadding(dp(16),dp(14),dp(16),dp(14));
-        StateListDrawable border = new StateListDrawable();
-        border.addState(new int[]{android.R.attr.state_focused}, shape(Color.WHITE,12,getColor(R.color.account_blue)));
-        border.addState(new int[]{}, shape(Color.WHITE,12,getColor(R.color.outline)));
-        view.setBackground(border);
+        PlannerUi.field(view, R.color.surface_soft);
         content.addView(view, new LinearLayout.LayoutParams(-1, -2));
         controls.add(view);
         return view;
@@ -470,6 +564,7 @@ public class AuthActivity extends Activity {
         if (!primary) shape.setStroke(dp(1),getColor(R.color.outline));
         button.setStateListAnimator(null);
         button.setBackground(shape);
+        PlannerUi.feedback(button);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(12);
         content.addView(button, params);

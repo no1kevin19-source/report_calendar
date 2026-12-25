@@ -72,7 +72,7 @@ foreach ($method in @('create','update')) {
             $auth = if ($identity -eq 'none') {$null} else {
                 @{uid=$(if ($identity -eq 'anonymous') {'alice'} else {$identity});token=@{email_verified=$false;firebase=@{sign_in_provider=$(if ($identity -eq 'anonymous') {'anonymous'} else {'password'})}}}
             }
-            $allowed = ($identity -eq 'alice' -and $variant -eq 'valid') -or ($method -eq 'create' -and $identity -eq 'bob' -and $variant -eq 'transferOwner')
+            $allowed = $false
             $cases += @{expectation=$(if($allowed){'ALLOW'}else{'DENY'});request=@{path='/databases/(default)/documents/assignments/task';method=$method;auth=$auth;time='2026-10-07T00:00:00Z';resource=@{data=$data}};resource=@{data=@{ownerUid='alice';visibility='public'}}}
         }
     }
@@ -83,7 +83,7 @@ foreach ($method in @('get','list','delete')) {
             $auth = if ($identity -eq 'none') {$null} else {
                 @{uid=$(if ($identity -eq 'anonymous') {'alice'} else {$identity});token=@{firebase=@{sign_in_provider=$(if ($identity -eq 'anonymous') {'anonymous'} else {'password'})}}}
             }
-            $allowed = if ($method -eq 'delete') {$identity -eq 'alice'} else {$identity -in @('alice','bob') -and $visibility -eq 'public'}
+            $allowed = $identity -eq 'alice'
             $cases += @{expectation=$(if($allowed){'ALLOW'}else{'DENY'});request=@{path='/databases/(default)/documents/assignments/task';method=$method;auth=$auth};resource=@{data=@{ownerUid='alice';visibility=$visibility}}}
         }
     }

@@ -29,33 +29,57 @@ final class AssignmentSync {
     }
     private JSONObject pending() {
         try { return new JSONObject(prefs.getString("assignment_public_outbox", "{}")); }
-        catch (JSONException e) { throw new IllegalStateException("공개 과제 저장 상태를 읽을 수 없습니다", e); }
+        catch (JSONException e) { throw new IllegalStateException("공개 과제 삭제 상태를 읽을 수 없습니다", e); }
     }
-    // Local schedule and its publication intention are committed together, before network I/O.
-    synchronized boolean save(JSONArray local, String documentId, String ownerUid, Map<String, Object> data) {
+    // Check the data, not a one-time flag: restoring an older backup must also be safe.
+    synchronized boolean migrate() {
         try {
+            JSONArray local = new JSONArray(prefs.getString("assignments", "[]"));
             JSONObject queue = pending();
-            if (!documentId.isEmpty()) {
-                JSONObject item = new JSONObject();
-                item.put("ownerUid", ownerUid);
-                item.put("revision", UUID.randomUUID().toString());
-                item.put("delete", data == null);
-                if (data != null) item.put("data", new JSONObject(data));
-                queue.put(documentId, item);
+            boolean changed = false;
+            for (int i = 0; i < local.length(); i++) {
+                JSONObject task = local.getJSONObject(i);
+                String doc = task.optString("cloudId");
+                if (doc.isEmpty()) continue;
+                String owner = task.optString("ownerUid");
+                if (!task.optString("id").startsWith("cloud-") && "public".equals(task.optString("visibility"))
+                        && !owner.isEmpty() && !queue.has(doc)) {
+                    queue.put(doc, new JSONObject().put("ownerUid", owner));
+                }
+                task.put("cloudId", "").put("ownerUid", "").put("visibility", "private");
+                changed = true;
             }
-            boolean saved = prefs.edit().putString("assignments", local.toString())
+            Iterator<String> keys = queue.keys();
+            while (keys.hasNext()) {
+                JSONObject item = queue.getJSONObject(keys.next());
+                if (!item.optBoolean("delete") || item.has("data") || item.optString("revision").isEmpty()) {
+                    item.remove("data");
+                    item.put("delete", true).put("revision", UUID.randomUUID().toString());
+                    changed = true;
+                }
+            }
+            return !changed || prefs.edit().putString("assignments", local.toString())
                 .putString("assignment_public_outbox", queue.toString()).commit();
-            if (saved) message = "";
-            notifyUi();
-            return saved;
         } catch (JSONException | IllegalStateException e) { return false; }
     }
-    synchronized boolean hasPending(String id) { return pending().has(id); }
+    synchronized boolean clearOwner(String uid) {
+        if (!migrate()) return false;
+        JSONObject queue = pending();
+        Iterator<String> keys = queue.keys();
+        while (keys.hasNext()) {
+            JSONObject item = queue.optJSONObject(keys.next());
+            if (item != null && uid.equals(item.optString("ownerUid"))) keys.remove();
+        }
+        boolean ok = prefs.edit().putString("assignment_public_outbox", queue.toString()).commit();
+        notifyUi();
+        return ok;
+    }
+    synchronized boolean hasPendingChanges() { return pending().length() > 0; }
     synchronized String status() {
         int count = pending().length();
-        if (count == 0) return "저장을 기다리는 공개 과제가 없어요.";
-        return "공개 과제 저장·삭제 " + count + "개가 아직 끝나지 않았어요. " + (message.isEmpty()
-            ? "완료 전에는 다른 사람에게 이전 내용이 보일 수 있어요." : message);
+        if (count == 0) return "삭제할 공개 과제가 없어요.";
+        return "이전 공개 과제 삭제 " + count + "개가 아직 끝나지 않았어요. " + (message.isEmpty()
+            ? "등록한 계정으로 로그인해 주세요." : message);
     }
     synchronized void observe(Runnable callback) { observers.add(callback); callback.run(); }
     synchronized void unobserve(Runnable callback) { observers.remove(callback); }
@@ -63,10 +87,11 @@ final class AssignmentSync {
         handler.post(() -> { for (Runnable observer : new ArrayList<>(observers)) observer.run(); });
     }
     synchronized void retry() {
+        if (!migrate()) return;
         FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
         if (user == null || user.isAnonymous()) { message = "등록한 계정으로 로그인한 뒤 다시 시도해 주세요."; notifyUi(); return; }
         if (user.getUid().equals(DeletionJournal.pendingUid(context))) {
-            message = "계정 삭제가 진행 중이라 공개 과제를 저장할 수 없어요."; notifyUi(); return;
+            message = "계정 삭제 과정에서 이전 공개 과제도 정리해요."; notifyUi(); return;
         }
         JSONObject queue = pending();
         Iterator<String> keys = queue.keys();
@@ -81,15 +106,7 @@ final class AssignmentSync {
     private void send(String id, JSONObject item) {
         String uid = item.optString("ownerUid");
         String revision = item.optString("revision");
-        boolean delete = item.optBoolean("delete");
-        Map<String, Object> fields = new HashMap<>();
-        if (!delete) {
-            JSONObject data = item.optJSONObject("data");
-            if (data == null) return;
-            Iterator<String> keys = data.keys();
-            while (keys.hasNext()) { String key = keys.next(); fields.put(key, data.opt(key)); }
-            fields.put("updatedAt", FieldValue.serverTimestamp());
-        }
+        if (!item.optBoolean("delete") || id.isEmpty() || id.contains("/")) return;
         running.add(id);
         DocumentReference ref = FirebaseFirestore.getInstance().collection("assignments").document(id);
         // Transactions fail offline instead of silently enqueuing stale SDK writes across accounts.
@@ -100,8 +117,7 @@ final class AssignmentSync {
             DocumentSnapshot previous = tx.get(ref);
             if (previous.exists() && !uid.equals(previous.getString("ownerUid")))
                 throw new IllegalStateException("Owner mismatch");
-            if (delete) { if (previous.exists()) tx.delete(ref); }
-            else tx.set(ref, fields);
+            if (previous.exists()) tx.delete(ref);
             return null;
         }).addOnCompleteListener(task -> {
             synchronized (AssignmentSync.this) {
@@ -115,7 +131,7 @@ final class AssignmentSync {
                         message = "저장 상태를 확인하지 못했어요. 다시 시도해 주세요.";
                     else message = "";
                 } else if (!task.isSuccessful()) {
-                    message = "공개 과제가 바뀌었는지 확인하지 못했어요. 인터넷 연결과 로그인 계정을 확인한 뒤 다시 시도해 주세요.";
+                    message = "공개 과제가 삭제됐는지 확인하지 못했어요. 인터넷 연결과 로그인 계정을 확인한 뒤 다시 시도해 주세요.";
                 }
                 notifyUi();
                 // A newer edit/delete waits for the old attempt to finish, never runs in parallel.
@@ -125,7 +141,7 @@ final class AssignmentSync {
         handler.postDelayed(() -> {
             synchronized (AssignmentSync.this) {
                 if (running.contains(id)) {
-                    message = "조금 오래 걸리고 있어요. 아직 저장·삭제가 끝났는지는 알 수 없어요.";
+                    message = "조금 오래 걸리고 있어요. 아직 삭제가 끝났는지는 알 수 없어요.";
                     notifyUi();
                 }
             }

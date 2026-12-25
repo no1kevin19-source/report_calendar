@@ -1,60 +1,8 @@
-# Public/private assignments
+# 개인 과제와 이전 공개 과제 정리
 
-Existing `report_calendar_native/assignments` JSON and all legacy fields remain intact.
-Missing visibility defaults to private. Additive metadata: visibility, cloudId, ownerUid.
-No migration uploads existing tasks. No notification implementation is added.
-
-Public content goes to `(default)/assignments/{cloudId}` in project-771b5 (Standard,
-Seoul). Public means visible to signed-in non-anonymous users, not anonymous web access.
-Document fields: id (=document ID), ownerUid, visibility=public, title (1..200), subject
-(1..100), period (1..20), detail (0..10000), dueMillis (integer 0..253402300799999),
-complete (boolean), updatedAt (server timestamp). No email, tokens or photo URIs.
-Photos remain device-only; shared image hosting requires a separate Storage feature.
-
-MainActivity reads `whereEqualTo("visibility", "public")` on explicit cloud import.
-It preserves local IDs/photos, skips pending writes, and treats other authors as read-only.
-No realtime listener or automatic cross-device deletion of already imported copies.
-Public content may have been copied by recipients; unpublishing cannot recall copies.
-
-AssignmentSync owns a durable per-document outbox (assignment_public_outbox) and writes
-it atomically with local tasks in the same SharedPreferences commit. Entries are scoped
-to the original UID; private tasks without any publication history never get an entry.
-Unpublish/deletion entries contain only UID, revision and delete=true, not private text.
-Transactions serialize old/new requests, fail offline, validate ownership, and use a
-stable document ID for idempotent retry. Activity recreation does not duplicate sends.
-The app retries on foreground entry and on the explicit retry button; no background job.
-20s delay is a status message, NOT cancellation or proof of failure. Errors retain the
-outbox. Login to the publishing account is required to finish a pending deletion.
-
-Users rules retain the email verification requirement on create/update. Assignment
-writes require non-anonymous ownership; profile/email verification policy is unchanged.
-Account deletion does not cascade to assignments. Unpublish tasks BEFORE account deletion;
-a server-owned cleanup trigger is a separate requirement before broad release.
-
-Security review: deny extra fields, private uploads, invalid types/lengths, forged owner,
-owner transfer, anonymous access, non-owner mutation and nested paths. Read allows only
-public documents (single absent-document reads support transactions). Rules are a prototype
-requiring review before broad release. No production user data used for verification.
-
-## Verification (2026-10-07)
-
-- assembleDebug and assembleDebugAndroidTest: successful.
-- JUnitCore: 28 tests passed (6 payload policy, 22 existing auth/deletion regression).
-- Disposable read-only API29 emulator, wifi/mobile data disabled: 15 tests passed
-  (8 assignment storage/draft/outbox tests, 7 auth lifecycle regressions). Fixtures
-  restore original calendar preferences. No connected physical-phone data was changed.
-- Firebase Rules evaluator: 249 synthetic cases passed, including missing-document
-  transaction reads, authenticated public reads, non-owner writes, private/extra-field
-  rejection and previous user-profile verification rules. No actual documents changed.
-- With user approval, deployed firestore.rules to project-771b5. This also deploys the
-  previously requested email_verified condition for users create/update; owner checks,
-  strict field validation, read and delete policy are retained.
-- Live account public upload/download, network-loss mid-commit, and cross-device
-  integration remain untested. App background execution is not guaranteed; reopen and
-  use retry to flush pending work. Recipient copies cannot be recalled on unpublish.
-
-I've set up prototype Security Rules to keep the data in Firestore safe. They are
-designed to be secure for authenticated public reads, owner-only validated writes,
-and denial of private content and unknown fields. However, you should review and
-verify them before broadly sharing your app. If you'd like, I can help you harden
-these rules.
+- 앱 시작 시 `AssignmentSync.migrate()`가 `report_calendar_native`의 과제 JSON과 전송 대기열을 확인합니다. 변환이 필요하면 같은 편집기의 한 번의 commit으로 두 값을 기록합니다. 과제 ID·제목·마감일·완료 여부·사진 URI는 그대로 둡니다. 다시 실행해도 중복되지 않습니다.
+- cloudId가 있는 과제는 visibility=private, cloudId와 ownerUid는 빈 문자열이 됩니다. 가져온 과제도 수정·완료·삭제가 가능하며 서버에 저장되지 않습니다.
+- 이 기기에서 만든 공개 과제(로컬 ID가 cloud-로 시작하지 않고 작성자 UID가 있는 경우)와 미전송 저장 요청은 서버 삭제 요청으로 바꿉니다. 대기열에는 과제 본문을 두지 않습니다. 가져온 다른 사람의 과제 때문에 서버 삭제를 요청하지 않습니다.
+- 작성자 로그인 시 본인 문서만 삭제합니다. 오프라인이거나 다른 계정이면 대기하며 등록 화면에서 재시도할 수 있습니다. 첫 실행만으로 다른 기기에서 작성한 문서나 이미 사라진 계정의 데이터까지 정리되지는 않습니다.
+- 최상위 assignments는 신규·수정 금지, 본인 조회·삭제만 가능합니다. 그룹 일정은 groups/{groupId}/assignments에서 별도로 관리합니다. AssignmentPublication.fields는 그룹 입력값 검증에도 사용합니다.
+- 계정 삭제 시 서버에서 ownerUid로 전체를 재조회하고 해당 계정의 대기열만 정리합니다. 규칙 테스트는 로컬 에뮬레이터에서만 진행합니다. 배포 순서는 README.md를 참고하세요.

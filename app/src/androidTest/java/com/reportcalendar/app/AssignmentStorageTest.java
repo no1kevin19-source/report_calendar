@@ -2,6 +2,13 @@ package com.reportcalendar.app;
 
 import android.content.*;
 import android.os.Build;
+import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
+import android.net.Uri;
+import android.provider.MediaStore;
+import java.io.*;
+import java.util.zip.CRC32;
+import java.util.zip.DeflaterOutputStream;
 import android.provider.Settings;
 import android.widget.*;
 import androidx.test.core.app.ActivityScenario;
@@ -25,8 +32,12 @@ public class AssignmentStorageTest {
     @Before public void setup() {
         context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         assertTrue("Disposable emulator required", Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("sdk"));
-        assertEquals(1, Settings.Global.getInt(context.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0));
-        assertEquals(0, Settings.Global.getInt(context.getContentResolver(), Settings.Global.WIFI_ON, 0));
+        if ("com.reportcalendar.groupqa".equals(context.getPackageName())) {
+            assertEquals("demo-report-calendar",FirebaseApp.getInstance().getOptions().getProjectId());
+        } else {
+            assertEquals(1, Settings.Global.getInt(context.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0));
+            assertEquals(0, Settings.Global.getInt(context.getContentResolver(), Settings.Global.WIFI_ON, 0));
+        }
         prefs = context.getSharedPreferences("report_calendar_native", 0);
         before = new HashMap<>(prefs.getAll());
         prefs.edit().clear().putString("assignments", "[]").commit();
@@ -66,16 +77,204 @@ public class AssignmentStorageTest {
     }
     private void fill(MainActivity a) {
         ((EditText)field(a,"titleInput")).setText("테스트 과제");
-        ((Spinner)field(a,"subjectSpinner")).setSelection(5);
+        ((EditText)field(a,"subjectInput")).setText("통합과학");
         ((Spinner)field(a,"periodSpinner")).setSelection(1);
     }
+    private TextView tab(MainActivity a, int index) {
+        return ((TextView[]) field(a, "tabs"))[index];
+    }
+
+    private void capture(MainActivity a, String name) {
+        android.view.View root = a.getWindow().getDecorView();
+        android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(root.getWidth(), root.getHeight(),
+            android.graphics.Bitmap.Config.ARGB_8888);
+        root.draw(new android.graphics.Canvas(image));
+        try (java.io.FileOutputStream output = new java.io.FileOutputStream(
+                new java.io.File(context.getExternalFilesDir(null), name + ".png"))) {
+            image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output);
+        } catch (java.io.IOException error) {
+            throw new AssertionError(error);
+        } finally { image.recycle(); }
+    }
+
+    @Test public void agendaFiltersAndDateNavigationKeepData() throws Exception {
+        Calendar due = Calendar.getInstance();
+        due.set(Calendar.HOUR_OF_DAY, 0);
+        due.set(Calendar.MINUTE, 0);
+        due.set(Calendar.SECOND, 0);
+        due.set(Calendar.MILLISECOND, 0);
+        JSONArray tasks = new JSONArray();
+        String[] names = {"영어 발표 준비", "실험 보고서 제출", "함수 그래프 그리기", "독서 감상문", "우리 동네 지도 만들기"};
+        String[] subjects = {"영어", "과학", "수학", "국어", "사회"};
+        int[] offsets = {0, 0, 1, 0, 3};
+        for (int i = 0; i < names.length; i++) {
+            Calendar day = (Calendar) due.clone();
+            day.add(Calendar.DATE, offsets[i]);
+            tasks.put(new JSONObject().put("id", "sample" + i).put("title", names[i])
+                .put("subject", subjects[i]).put("period", (i + 1) + "교시")
+                .put("dueMillis", day.getTimeInMillis()).put("complete", i == 3));
+        }
+        prefs.edit().putString("assignments", tasks.toString()).commit();
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                assertTrue(tab(a, 0).isSelected());
+                assertEquals(names[0], ((TextView)field(a, "nearestText")).getText().toString());
+                capture(a, "04-home");
+                TextView[] filters = (TextView[])field(a, "filters");
+                filters[2].performClick();
+                assertEquals(1, ((LinearLayout)field(a, "weekList")).getChildCount());
+                filters[1].performClick();
+                assertEquals(4, ((LinearLayout)field(a, "weekList")).getChildCount());
+                ((LinearLayout)field(a, "weekStrip")).getChildAt(due.get(Calendar.DAY_OF_WEEK)-1).performClick();
+                assertTrue(tab(a, 1).isSelected());
+                assertEquals(4, ((LinearLayout)field(a,"dayAgenda")).getChildCount());
+            });
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                capture(a, "05-month");
+                tab(a, 2).performClick();
+                fill(a);
+                ((EditText)field(a, "titleInput")).setText("실험 결과 발표");
+            });
+            screen.recreate();
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                assertTrue(((LinearLayout)field(a, "formActions")).isShown());
+                capture(a, "06-form");
+                call(a, "leavePage");
+                assertTrue(tab(a, 1).isSelected());
+                assertEquals("이어쓰기", tab(a, 2).getText().toString());
+                tab(a, 4).performClick();
+            });
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                capture(a, "07-reminders");
+                tab(a, 2).performClick();
+                assertEquals("실험 결과 발표", ((EditText)field(a, "titleInput")).getText().toString());
+            });
+        }
+        assertEquals(tasks.toString(), saved().toString());
+    }
+
+    @Test public void quickCompletionUndoAndDateShortcuts() throws Exception {
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> {
+                tab(a, 2).performClick();
+                fill(a);
+                ((TextView[])field(a, "quickDates"))[1].performClick();
+                assertTrue(((TextView[])field(a, "quickDates"))[1].isSelected());
+                call(a, "saveAssignmentFromForm");
+                assertEquals(1,saved().length());
+                Calendar target = Calendar.getInstance();
+                target.add(Calendar.DATE,1);
+                assertEquals(GroupCalendar.key(target),GroupCalendar.key(GroupCalendar.day(saved().optJSONObject(0).optLong("dueMillis"))));
+                LinearLayout item=(LinearLayout)((LinearLayout)field(a,"weekList")).getChildAt(0);
+                item.getChildAt(item.getChildCount()-1).performClick();
+                assertTrue(saved().optJSONObject(0).optBoolean("complete"));
+                ((Button)field(a,"undoButton")).performClick();
+                assertFalse(saved().optJSONObject(0).optBoolean("complete"));
+                assertEquals(1,saved().length());
+                assertEquals(0,queue().length());
+                tab(a,1).performClick();
+                try {
+                    Method select=MainActivity.class.getDeclaredMethod("selectDay",Calendar.class);
+                    select.setAccessible(true);
+                    select.invoke(a,GroupCalendar.day(target.getTimeInMillis()));
+                } catch(Exception e){throw new AssertionError(e);}
+                tab(a,2).performClick();
+                assertEquals(GroupCalendar.key(target),GroupCalendar.key((Calendar)field(a,"selectedDueDate")));
+            });
+        }
+    }
+
+    @Test public void narrowCalendarWithLargerText() throws Exception {
+        // Keep display changes local to this test window.
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> {
+                a.getWindow().setLayout(Math.round(320*a.getResources().getDisplayMetrics().density),-1);
+                Calendar christmas = GroupCalendar.day(System.currentTimeMillis());
+                christmas.set(Calendar.MONTH,Calendar.DECEMBER);
+                christmas.set(Calendar.DAY_OF_MONTH,25);
+                try {
+                    Method m=MainActivity.class.getDeclaredMethod("selectDay",Calendar.class);
+                    m.setAccessible(true);
+                    m.invoke(a,christmas);
+                } catch(Exception e){throw new AssertionError(e);}
+                tab(a,1).performClick();
+                enlargeText(a.getWindow().getDecorView(),1.3f/a.getResources().getConfiguration().fontScale);
+            });
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                GridLayout grid=(GridLayout)field(a,"calendarGrid");
+                assertEquals(320,Math.round(a.getWindow().getDecorView().getWidth()/a.getResources().getDisplayMetrics().density));
+                boolean seen=false;
+                for(int i=7;i<grid.getChildCount();i++){
+                    LinearLayout cell=(LinearLayout)grid.getChildAt(i);
+                    assertTrue(cell.getRight()<=grid.getWidth());
+                    if(cell.getChildCount()>1 && cell.getChildAt(1) instanceof TextView){
+                        TextView name=(TextView)cell.getChildAt(1);
+                        if("성탄절".contentEquals(name.getText())) {
+                            seen=true;
+                            assertEquals(9f*1.3f,name.getTextSize()/a.getResources().getDisplayMetrics().density,0.6f);
+                            assertEquals(3,name.getLayout().getLineEnd(name.getLineCount()-1));
+                            assertTrue(name.getLayout().getHeight()<=name.getHeight());
+                        }
+                    }
+                }
+                assertTrue(seen);
+                capture(a,"calendar-320");
+            });
+        }
+    }
+
+    private void enlargeText(android.view.View view,float factor) {
+        if(view instanceof TextView) {
+            TextView label=(TextView)view;
+            if(Build.VERSION.SDK_INT>=26) label.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE);
+            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,label.getTextSize()*factor);
+        } else if(view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group=(android.view.ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++) enlargeText(group.getChildAt(i),factor);
+        }
+    }
+
+    @Test public void searchIncludesDetailsAndCompletedTasks() throws Exception {
+        JSONArray data = new JSONArray();
+        data.put(new JSONObject().put("id","one").put("title","실험").put("subject","과학").put("detail","A4 준비").put("complete",true));
+        data.put(new JSONObject().put("id","two").put("title","회화").put("subject","영어"));
+        prefs.edit().putString("assignments",data.toString()).commit();
+        try(ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
+            android.app.Dialog[] dialog = new android.app.Dialog[1];
+            EditText[] query = new EditText[1];
+            TextView[] count = new TextView[1];
+            screen.onActivity(a -> {
+                try {
+                    Method open=MainActivity.class.getDeclaredMethod("openSearch");
+                    open.setAccessible(true);
+                    dialog[0]=(android.app.Dialog)open.invoke(a);
+                    android.view.ViewGroup root=dialog[0].findViewById(android.R.id.content);
+                    LinearLayout screenRoot=(LinearLayout)root.getChildAt(0);
+                    query[0]=(EditText)((LinearLayout)screenRoot.getChildAt(0)).getChildAt(1);
+                    count[0]=(TextView)screenRoot.getChildAt(1);
+                } catch(Exception e){throw new AssertionError(e);}
+            });
+            for(String term:new String[]{"a4","영어","실험","없는 과제",""}) {
+                screen.onActivity(a -> query[0].setText(term));
+                Thread.sleep(300);
+                screen.onActivity(a -> assertTrue(count[0].getText().toString().contains(
+                    term.isEmpty() ? "2개" : term.equals("없는 과제") ? "결과가 없어요" : "1개")));
+            }
+            screen.onActivity(a -> dialog[0].dismiss());
+            assertEquals(data.toString(),saved().toString());
+        }
+    }
+
     @Test public void legacyJsonDefaultsToPrivateAndNeverQueues() throws Exception {
         prefs.edit().putString("assignments", "[{\"id\":\"legacy\",\"title\":\"기존 과제\",\"photos\":[\"content://local/photo\"]}]").commit();
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
             screen.onActivity(a -> {
                 Object item=((List<?>)field(a,"assignments")).get(0);
-                assertEquals(false, field(item,"isPublic"));
-                assertEquals("", field(item,"cloudId"));
                 assertEquals(1, ((List<?>)field(item,"photos")).size());
                 assertEquals(0, queue().length());
             });
@@ -88,83 +287,214 @@ public class AssignmentStorageTest {
         }
         assertEquals(1, saved().length());
         assertEquals("private", saved().getJSONObject(0).getString("visibility"));
+        assertEquals("통합과학", saved().getJSONObject(0).getString("subject"));
+        assertEquals("1교시", saved().getJSONObject(0).getString("period"));
         assertEquals(0, queue().length());
     }
-    @Test public void publicRegistrationRequiresLoginWithoutLosingDraft() {
+    // Stream 50 MP PNGs one scanline at a time so the fixture itself never allocates a full bitmap.
+    private void chunk(DataOutputStream out, String type, byte[] bytes) throws IOException {
+        byte[] tag = type.getBytes("US-ASCII");
+        CRC32 crc = new CRC32(); crc.update(tag); crc.update(bytes);
+        out.writeInt(bytes.length); out.write(tag); out.write(bytes); out.writeInt((int)crc.getValue());
+    }
+    private void largePng(Uri uri, int shade) throws IOException {
+        ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+        byte[] row = new byte[8193];
+        Arrays.fill(row,1,row.length,(byte)shade);
+        try (DeflaterOutputStream stream = new DeflaterOutputStream(compressed)) {
+            for (int y=0;y<6144;y++) stream.write(row);
+        }
+        try (DataOutputStream out = new DataOutputStream(context.getContentResolver().openOutputStream(uri))) {
+            out.writeLong(0x89504e470d0a1a0aL);
+            chunk(out,"IHDR",java.nio.ByteBuffer.allocate(13).putInt(8192).putInt(6144).put((byte)8).array());
+            chunk(out,"IDAT",compressed.toByteArray());
+            chunk(out,"IEND",new byte[0]);
+        }
+    }
+    @Test public void severalLargeImagesUseBoundedPreviews() throws Exception {
+        Assume.assumeTrue("com.reportcalendar.groupqa".equals(context.getPackageName()) && Build.VERSION.SDK_INT >= 29);
+        List<Uri> originals = new ArrayList<>();
+        List<ImageView> images = new ArrayList<>();
+        ContentResolver resolver = context.getContentResolver();
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            for (int i=0;i<3;i++) {
+                ContentValues meta = new ContentValues();
+                meta.put(MediaStore.Images.Media.DISPLAY_NAME,"qa-"+System.nanoTime()+".png");
+                meta.put(MediaStore.Images.Media.MIME_TYPE,"image/png");
+                Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,meta);
+                assertNotNull(uri); originals.add(uri);
+                largePng(uri,40+i*60);
+            }
             screen.onActivity(a -> {
-                fill(a); ((Spinner)field(a,"visibilitySpinner")).setSelection(1);
-                call(a,"saveAssignmentFromForm");
-                assertEquals(0, saved().length());
-                assertEquals("테스트 과제", ((EditText)field(a,"titleInput")).getText().toString());
+                tab(a,2).performClick();
+                ((List<Uri>)field(a,"selectedPhotos")).addAll(originals);
+                call(a,"refreshPhotoPreview");
+                LinearLayout previews = (LinearLayout)field(a,"photoPreviewList");
+                ArrayList<String> values = new ArrayList<>();
+                for (int i=0;i<3;i++) {
+                    images.add((ImageView)((FrameLayout)previews.getChildAt(i)).getChildAt(0));
+                    values.add(originals.get(i).toString());
+                }
+                try {
+                    Method detail=MainActivity.class.getDeclaredMethod("detailPhotos",List.class);
+                    detail.setAccessible(true);
+                    HorizontalScrollView strip=(HorizontalScrollView)detail.invoke(a,values);
+                    LinearLayout photos=(LinearLayout)strip.getChildAt(0);
+                    for(int i=0;i<3;i++) images.add((ImageView)photos.getChildAt(i));
+                } catch(Exception e) {throw new AssertionError(e);}
+            });
+            int[] loaded={0};
+            for(int attempt=0;attempt<300 && loaded[0]<6;attempt++) {
+                Thread.sleep(100);
+                screen.onActivity(a->{
+                    loaded[0]=0;
+                    for(ImageView image:images) if(image.getDrawable() instanceof BitmapDrawable) {
+                        Bitmap bitmap=((BitmapDrawable)image.getDrawable()).getBitmap();
+                        assertTrue(bitmap.getWidth()<=512 && bitmap.getHeight()<=512);
+                        assertEquals(bitmap.getWidth()*3,bitmap.getHeight()*4);
+                        loaded[0]++;
+                    }
+                });
+            }
+            assertEquals(6,loaded[0]);
+            screen.onActivity(a->{
+                LinearLayout previews=(LinearLayout)field(a,"photoPreviewList");
+                ((FrameLayout)previews.getChildAt(1)).getChildAt(1).performClick();
+                assertEquals(Arrays.asList(originals.get(0),originals.get(2)),field(a,"selectedPhotos"));
+            });
+            try (InputStream original = resolver.openInputStream(originals.get(1))) { assertNotNull(original); }
+        } finally {
+            for (Uri uri : originals) resolver.delete(uri,null,null);
+        }
+    }
+    @Test public void untouchedCalendarDateIsNotADraftAfterRotation() {
+        Calendar target=GroupCalendar.day(System.currentTimeMillis());
+        target.add(Calendar.DATE,10);
+        try (ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a->{
+                tab(a,1).performClick();
+                try {
+                    Method select=MainActivity.class.getDeclaredMethod("selectDay",Calendar.class);
+                    select.setAccessible(true); select.invoke(a,target);
+                } catch (Exception e) { throw new AssertionError(e); }
+                tab(a,2).performClick();
+                assertEquals(target.getTimeInMillis(),((Calendar)field(a,"selectedDueDate")).getTimeInMillis());
+            });
+            screen.recreate();
+            screen.onActivity(a->{
+                call(a,"leavePage");
+                assertEquals("등록",tab(a,2).getText().toString());
+                tab(a,2).performClick();
+                ((TextView[])field(a,"quickDates"))[0].performClick();
+            });
+            screen.recreate();
+            screen.onActivity(a->{
+                call(a,"leavePage");
+                assertEquals("이어쓰기",tab(a,2).getText().toString());
+                assertEquals(0,saved().length());
             });
         }
     }
-    @Test public void rotationKeepsVisibilityAndDraft() {
+    @Test public void eighthPeriodSurvivesRecreationAndLocalSave() throws Exception {
+        try (ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a->{
+                tab(a,2).performClick(); fill(a);
+                Spinner periods = (Spinner)field(a,"periodSpinner");
+                assertEquals(9,periods.getCount());
+                periods.setSelection(8);
+            });
+            screen.recreate();
+            screen.onActivity(a->call(a,"saveAssignmentFromForm"));
+            assertEquals("8교시",saved().getJSONObject(0).getString("period"));
+            assertEquals(0,queue().length());
+        }
+    }
+    @Test public void blankSubjectRequiresTyping() {
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
-            screen.onActivity(a -> { fill(a); ((Spinner)field(a,"visibilitySpinner")).setSelection(1); });
+            screen.onActivity(a -> {
+                tab(a, 2).performClick();
+                fill(a);
+                EditText subject = (EditText)field(a,"subjectInput");
+                assertTrue(subject.isShown());
+                subject.setText("   ");
+                call(a,"saveAssignmentFromForm");
+                assertNotNull(subject.getError());
+                assertEquals(0, saved().length());
+            });
+        }
+    }
+    @Test public void personalRegistrationHasNoSharingControls() {
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> {
+                tab(a,2).performClick();
+                LinearLayout form=(LinearLayout)field(a,"formBody");
+                ArrayList<android.view.View> matches=new ArrayList<>();
+                form.findViewsWithText(matches,"공개 범위",android.view.View.FIND_VIEWS_WITH_TEXT);
+                assertTrue(matches.isEmpty());
+                form.findViewsWithText(matches,"비공개로 전환",android.view.View.FIND_VIEWS_WITH_TEXT);
+                assertTrue(matches.isEmpty());
+                assertTrue(((EditText)field(a,"detailInput")).isShown());
+            });
+        }
+    }
+    @Test public void rotationKeepsPersonalDraftLocal() throws Exception {
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> { tab(a,2).performClick(); fill(a); });
             screen.recreate();
             screen.onActivity(a -> {
-                assertEquals(1, ((Spinner)field(a,"visibilitySpinner")).getSelectedItemPosition());
+                assertEquals("통합과학", ((EditText)field(a,"subjectInput")).getText().toString());
                 assertEquals("테스트 과제", ((EditText)field(a,"titleInput")).getText().toString());
+                call(a,"saveAssignmentFromForm");
             });
+            assertEquals("private",saved().getJSONObject(0).getString("visibility"));
+            assertEquals(0,queue().length());
         }
     }
-    @Test public void publicOutboxIsIdempotentAndPrivateTransitionContainsNoText() throws Exception {
-        AssignmentSync sync = AssignmentSync.get(context);
-        Map<String,Object> fields=AssignmentPublication.fields("doc", "alice", "공개", "과학", "1교시", "내용", 1L, false);
-        assertTrue(sync.save(new JSONArray(), "doc", "alice", fields));
-        String first=queue().getJSONObject("doc").getString("revision");
-        assertTrue(sync.save(new JSONArray(), "doc", "alice", fields));
-        assertEquals(1, queue().length());
-        assertNotEquals(first, queue().getJSONObject("doc").getString("revision"));
-        assertTrue(sync.save(new JSONArray(), "doc", "alice", null));
-        JSONObject removal=queue().getJSONObject("doc");
-        assertTrue(removal.getBoolean("delete"));
-        assertFalse(removal.has("data"));
-        assertFalse(removal.toString().contains("내용"));
-        assertEquals("alice", removal.getString("ownerUid"));
-    }
-    @Test public void privateSavePreservesOtherPendingPublicWrites() throws Exception {
-        AssignmentSync sync=AssignmentSync.get(context);
-        assertTrue(sync.save(new JSONArray(), "doc", "alice", null));
-        assertTrue(sync.save(new JSONArray("[{\"id\":\"private\"}]"), "", "", null));
-        assertEquals(1, queue().length());
-        assertTrue(queue().getJSONObject("doc").getBoolean("delete"));
-        assertEquals("private", saved().getJSONObject(0).getString("id"));
-    }
-    @Test public void unpublishQueuesDeletionNotPrivateContent() throws Exception {
-        prefs.edit().putString("assignments", "[{\"id\":\"mine\",\"cloudId\":\"doc\",\"ownerUid\":\"alice\",\"visibility\":\"public\",\"title\":\"공개\"}]").commit();
+    @Test public void retiredPublicTasksStayEditableAndQueueOnlyOwnedDeletes() throws Exception {
+        JSONArray tasks = new JSONArray();
+        for (String id : Arrays.asList("mine","cloud-other")) {
+            tasks.put(new JSONObject().put("id",id).put("cloudId",id.equals("mine")?"own":"other")
+                .put("ownerUid",id.equals("mine")?"alice":"bob").put("visibility","public")
+                .put("title","원본").put("period","1교시").put("subject","과학").put("complete",true)
+                .put("dueMillis",1234567890L).put("photos",new JSONArray().put("content://local/photo")));
+        }
+        JSONObject out = new JSONObject().put("pending",new JSONObject().put("ownerUid","alice")
+            .put("delete",false).put("data",new JSONObject().put("title","민감한 내용")));
+        prefs.edit().putString("assignments",tasks.toString()).putString("assignment_public_outbox",out.toString()).commit();
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            String migrated = saved().toString(), pending = queue().toString();
+            screen.recreate();
+            assertEquals(migrated,saved().toString());
+            assertEquals(pending,queue().toString());
+            assertEquals(2,saved().length());
+            assertEquals(2,queue().length());
+            for (String key : Arrays.asList("own","pending")) {
+                assertTrue(queue().getJSONObject(key).getBoolean("delete"));
+                assertFalse(queue().getJSONObject(key).has("data"));
+            }
+            for (int i=0;i<2;i++) {
+                JSONObject local=saved().getJSONObject(i);
+                assertEquals("",local.getString("cloudId"));
+                assertEquals("",local.getString("ownerUid"));
+                assertEquals("private",local.getString("visibility"));
+                assertEquals("원본",local.getString("title"));
+                assertEquals(1234567890L,local.getLong("dueMillis"));
+                assertTrue(local.getBoolean("complete"));
+                assertEquals("content://local/photo",local.getJSONArray("photos").getString(0));
+            }
             screen.onActivity(a -> {
                 try {
-                    Object item=((List<?>)field(a,"assignments")).get(0);
-                    Field visibility=item.getClass().getDeclaredField("isPublic"); visibility.setAccessible(true); visibility.set(item,false);
-                    Field title=item.getClass().getDeclaredField("title"); title.setAccessible(true); title.set(item,"비밀 내용");
-                    Method save=a.getClass().getDeclaredMethod("savePublication",item.getClass(),boolean.class); save.setAccessible(true);
-                    assertEquals(true, save.invoke(a,item,false));
-                    assertTrue(queue().getJSONObject("doc").getBoolean("delete"));
-                    assertFalse(queue().toString().contains("비밀"));
-                    assertEquals("private",saved().getJSONObject(0).getString("visibility"));
-                    assertEquals("doc",saved().getJSONObject(0).getString("cloudId"));
-                } catch (Exception e) { throw new AssertionError(e); }
+                    Object other=((List<?>)field(a,"assignments")).get(1);
+                    Method toggle=MainActivity.class.getDeclaredMethod("toggleCompletion",other.getClass(),boolean.class);
+                    toggle.setAccessible(true); toggle.invoke(a,other,false);
+                    assertFalse(saved().getJSONObject(1).getBoolean("complete"));
+                    Method edit=MainActivity.class.getDeclaredMethod("editAssignment",other.getClass());
+                    edit.setAccessible(true); edit.invoke(a,other);
+                    fill(a); call(a,"saveAssignmentFromForm");
+                    assertEquals("테스트 과제",saved().getJSONObject(1).getString("title"));
+                } catch(Exception e) {throw new AssertionError(e);}
             });
-        }
-    }
-    @Test public void confirmedUnpublishBecomesEditableLocalTask() throws Exception {
-        prefs.edit().putString("assignments", "[{\"id\":\"mine\",\"cloudId\":\"doc\",\"ownerUid\":\"alice\",\"visibility\":\"private\",\"title\":\"비공개\",\"subject\":\"과학\",\"period\":\"1교시\"}]").commit();
-        try (ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
-            screen.onActivity(a -> {
-                try {
-                    Object item=((List<?>)field(a,"assignments")).get(0);
-                    Method edit=a.getClass().getDeclaredMethod("loadAssignmentIntoForm",item.getClass()); edit.setAccessible(true); edit.invoke(a,item);
-                    ((EditText)field(a,"titleInput")).setText("로컬 수정");
-                    call(a,"saveAssignmentFromForm");
-                    assertEquals("",saved().getJSONObject(0).getString("cloudId"));
-                    assertEquals("로컬 수정",saved().getJSONObject(0).getString("title"));
-                    assertEquals(0,queue().length());
-                } catch (Exception e) {throw new AssertionError(e);}
-            });
+            assertEquals(pending,queue().toString());
         }
     }
 }

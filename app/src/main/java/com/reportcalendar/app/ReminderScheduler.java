@@ -51,6 +51,7 @@ final class ReminderScheduler {
     }
     static synchronized void reschedule(Context c) {
         channel(c);
+        GroupReminderJob.configure(c, false);
         SharedPreferences p = prefs(c);
         AlarmManager am = c.getSystemService(AlarmManager.class);
         long old = p.getLong(PENDING, -1), now = System.currentTimeMillis(), next = Long.MAX_VALUE;
@@ -104,9 +105,12 @@ final class ReminderScheduler {
         return post(c, 8203, "테스트 알림", Collections.singletonList("수행평가 알림이 이렇게 표시돼요."));
     }
     private static boolean post(Context c, int id, String title, List<String> lines) {
+        return post(c, id, title, lines, new Intent(c, MainActivity.class)
+            .setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+    static boolean post(Context c, int id, String title, List<String> lines, Intent open) {
         if (!allowed(c)) return false;
-        Intent open = new Intent(c, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent click = PendingIntent.getActivity(c, 8204, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent click = PendingIntent.getActivity(c, id, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(c, CHANNEL) : new Notification.Builder(c);
         Notification.InboxStyle style = new Notification.InboxStyle();
         for (int i = 0; i < Math.min(lines.size(), 6); i++) style.addLine(lines.get(i));
