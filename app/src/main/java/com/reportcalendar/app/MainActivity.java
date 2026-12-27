@@ -54,7 +54,11 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final int PHOTO_REQUEST_CODE = 4001;
     private static final String PREFS = "report_calendar_native";
-    private static final String KEY_ASSIGNMENTS = "assignments";
+    private static final String STATE_OWNER = "planner_owner_uid";
+    private String plannerUid;
+    private boolean switchingAccount;
+    private boolean waitingForPhoto;
+    private final FirebaseAuth.AuthStateListener accountWatch = ignored -> checkAccount();
     private static final String KEY_REMINDER_DAYS = "reminder_days";
     private static final String KEY_REMINDER_TIME = "reminder_time";
     private static final String STATE_TITLE = "state_title";
@@ -154,20 +158,22 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         FirebaseApp.initializeApp(this);
         firebaseAuth = FirebaseAuth.getInstance();
+        plannerUid = PersonalCalendar.currentUid();
         resetDueDate(startOfToday());
         visibleMonth = startOfToday();
         visibleMonth.set(Calendar.DAY_OF_MONTH, 1);
         selectedCalendarDay = startOfToday();
         lastTodayMillis = startOfToday().getTimeInMillis();
         getWindow().setStatusBarColor(color(R.color.app_background));
-        if (!AssignmentSync.get(this).migrate()) {
+        if (!AssignmentSync.get(this).migrate() || !PersonalCalendar.prepare(prefs, plannerUid)) {
             Toast.makeText(this, "과제를 안전하게 불러오지 못했어요. 저장 공간을 확인하고 다시 열어 주세요.", Toast.LENGTH_LONG).show();
             finish();
             return;
         }
         loadAssignments();
         buildUi();
-        if (savedInstanceState != null) {
+        if (savedInstanceState != null && plannerUid.equals(savedInstanceState.getString(STATE_OWNER))) {
+            waitingForPhoto = savedInstanceState.getBoolean("waiting_for_photo");
             restoreTransientState(savedInstanceState);
             filter = savedInstanceState.getInt("agenda_filter", WEEK);
             // Restore the current page before rendering so entering FORM doesn't overwrite its origin.
@@ -181,9 +187,26 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onRestoreInstanceState(Bundle state) {
+        // Android's own EditText/Spinner hierarchy must also belong to this account.
+        if (plannerUid.equals(state.getString(STATE_OWNER))) super.onRestoreInstanceState(state);
+    }
+
+    private boolean checkAccount() {
+        if (isFinishing() || isDestroyed() || switchingAccount) return false;
+        if (plannerUid.equals(PersonalCalendar.currentUid())) return true;
+        // Drop stale dialogs, undo callbacks and form views together before showing another user.
+        switchingAccount = true;
+        getWindow().getDecorView().setVisibility(View.INVISIBLE);
+        recreate();
+        return false;
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
-        if (isFinishing()) return;
+        if (!checkAccount()) return;
+        firebaseAuth.addAuthStateListener(accountWatch);
         AuthController.get(this).foreground();
         updateAccount();
         AssignmentSync.get(this).observe(publicationObserver);
@@ -202,6 +225,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        firebaseAuth.removeAuthStateListener(accountWatch);
         AssignmentSync.get(this).unobserve(publicationObserver);
         super.onPause();
     }
@@ -209,6 +233,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        outState.putString(STATE_OWNER, plannerUid);
+        outState.putBoolean("waiting_for_photo", waitingForPhoto);
         outState.putInt("planner_page", page);
         outState.putInt("editor_origin", returnPage);
         outState.putInt("agenda_filter", filter);
@@ -1011,13 +1037,16 @@ public class MainActivity extends Activity {
         intent.setType("image/*");
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        waitingForPhoto = true;
         startActivityForResult(Intent.createChooser(intent, getString(R.string.photo_chooser_title)), PHOTO_REQUEST_CODE);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PHOTO_REQUEST_CODE || resultCode != RESULT_OK || data == null) {
+        if (requestCode != PHOTO_REQUEST_CODE || !waitingForPhoto) return;
+        waitingForPhoto = false;
+        if (!plannerUid.equals(PersonalCalendar.currentUid()) || resultCode != RESULT_OK || data == null) {
             return;
         }
 
@@ -2228,7 +2257,7 @@ public class MainActivity extends Activity {
     private void loadAssignments() {
         assignments.clear();
         try {
-            JSONArray array = new JSONArray(prefs.getString(KEY_ASSIGNMENTS, "[]"));
+            JSONArray array = new JSONArray(prefs.getString(PersonalCalendar.key(plannerUid), "[]"));
             for (int i = 0; i < array.length(); i++) {
                 assignments.add(Assignment.fromJson(array.getJSONObject(i)));
             }
@@ -2240,7 +2269,7 @@ public class MainActivity extends Activity {
     private boolean saveAssignments() {
         JSONArray array = new JSONArray();
         for (Assignment item : assignments) array.put(item.toJson());
-        if (!prefs.edit().putString(KEY_ASSIGNMENTS, array.toString()).commit()) return false;
+        if (!PersonalCalendar.save(prefs, plannerUid, array.toString())) return false;
         ReminderScheduler.reschedule(this);
         return true;
     }

@@ -53,7 +53,7 @@ final class AuthController {
             registration.edit().clear().commit();
         }
         auth.addAuthStateListener(ignored -> {
-            GroupReminderJob.configure(context, false);
+            ReminderScheduler.reschedule(context);
             AssignmentSync.get(context).retry();
             publish();
         });
@@ -320,7 +320,7 @@ final class AuthController {
         if (id == 0) return;
         auth.signOut();
         clearProviderSession();
-        finish(id, "로그아웃했어요. 휴대폰에 저장한 수행평가는 그대로예요.");
+        finish(id, "로그아웃했어요. 이 계정의 개인 일정은 숨겨졌어요.");
     }
     private void clearProviderSession() {
         try {

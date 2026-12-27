@@ -214,8 +214,8 @@ public class AuthActivity extends Activity {
             if (hasProvider(user, "password")) menuRow("비밀번호 재설정", "이메일로 재설정 링크 받기", R.drawable.ic_assignment, () -> flow.resetPassword(user.getEmail()), false);
             else label("Google 계정의 비밀번호는 Google 계정 설정에서 변경할 수 있어요.", 14);
             label("계정 관리", 14).setTextColor(getColor(R.color.account_accent));
-            menuRow("로그아웃", "이 기기의 수행평가는 유지돼요", R.drawable.ic_chevron_right, () -> {
-                dialog = new AlertDialog.Builder(this).setMessage("로그아웃할까요? 이 기기의 수행평가는 삭제되지 않습니다.")
+            menuRow("로그아웃", "로그아웃하면 개인 일정이 숨겨져요", R.drawable.ic_chevron_right, () -> {
+                dialog = new AlertDialog.Builder(this).setMessage("로그아웃할까요? 이 휴대폰에서 같은 계정으로 다시 로그인하면 개인 일정을 볼 수 있어요. 그룹 일정은 삭제되지 않아요.")
                     .setNegativeButton("취소", null).setPositiveButton("로그아웃", (d, w) -> flow.signOut()).show();
             }, false);
             menuRow("계정 삭제", "본인 확인 후 계정 삭제", R.drawable.ic_close, () -> confirmAccountDeletion(user), true);
@@ -362,7 +362,7 @@ public class AuthActivity extends Activity {
     private void confirmGuestSwitch(Runnable action, String title) {
         if (!GroupStore.guest()) { action.run(); return; }
         dialog = new AlertDialog.Builder(this).setTitle(title + " 전에 확인해 주세요")
-            .setMessage("로그아웃하거나 다른 계정으로 바꾸면 이 게스트 계정으로 돌아올 수 없어요. 그룹에 다시 참여하려면 새 초대 코드가 필요해요. 휴대폰의 개인 일정은 그대로 남아요.")
+            .setMessage("로그아웃하거나 다른 계정으로 바꾸면 이 게스트 계정으로 돌아올 수 없어요. 그룹에 다시 참여하려면 새 초대 코드가 필요해요. 게스트로 저장한 개인 일정도 다시 볼 수 없어요.")
             .setNegativeButton("취소", null).setPositiveButton(title, (d,w) -> action.run()).show();
     }
     private boolean hasProvider(FirebaseUser user, String name) {
@@ -389,7 +389,7 @@ public class AuthActivity extends Activity {
         StringBuilder warning = new StringBuilder("내가 그룹장인 그룹 ").append(owned.size())
             .append("개와 그 안의 일정이 모든 멤버에게서 사라져요. 되돌릴 수 없어요.");
         for (String name : owned.values()) warning.append("\n• ").append(name);
-        warning.append("\n\n다른 그룹에서는 탈퇴하고 이전 공개 과제, 프로필, 계정을 삭제해요. 휴대폰의 개인 과제는 남아요. 도중에 중단해도 이미 삭제된 데이터는 복구할 수 없어요.");
+        warning.append("\n\n다른 그룹에서는 탈퇴하고 이전 공개 과제, 프로필, 계정을 삭제해요. 이 계정의 개인 일정은 휴대폰에 남지만 다시 열 수 없어요. 도중에 중단해도 이미 삭제된 데이터는 복구할 수 없어요.");
         dialog = new AlertDialog.Builder(this).setTitle("계정을 삭제할까요?")
             .setMessage(warning.toString())
             .setNegativeButton("취소", null).setPositiveButton("본인 인증 후 삭제", (d, w) -> {

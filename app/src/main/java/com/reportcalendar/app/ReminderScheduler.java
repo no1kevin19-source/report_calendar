@@ -13,6 +13,7 @@ final class ReminderScheduler {
     static final String ENABLED = "reminder_enabled";
     static final String PENDING = "reminder_pending_at";
     static final String DELIVERED = "reminder_delivered_at";
+    private static final String OWNER = "personal_reminder_uid";
     static final String ACTION = "com.reportcalendar.app.REMIND";
     private static final int ALARM_ID = 8201, NOTICE_ID = 8202;
     static SharedPreferences prefs(Context c) {
@@ -40,8 +41,11 @@ final class ReminderScheduler {
         return PendingIntent.getBroadcast(c, ALARM_ID, new Intent(c, ReminderReceiver.class)
             .setAction(ACTION).putExtra("at", at), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
-    private static JSONArray assignments(SharedPreferences p) {
-        try { return new JSONArray(p.getString("assignments", "[]")); }
+    private static String deliveredKey(String uid) {
+        return uid.isEmpty() ? DELIVERED : DELIVERED + ".uid." + uid;
+    }
+    private static JSONArray assignments(SharedPreferences p, String uid) {
+        try { return new JSONArray(p.getString(PersonalCalendar.key(uid), "[]")); }
         catch (JSONException e) { return new JSONArray(); }
     }
     private static long at(JSONObject item, SharedPreferences p) {
@@ -56,11 +60,17 @@ final class ReminderScheduler {
         AlarmManager am = c.getSystemService(AlarmManager.class);
         long old = p.getLong(PENDING, -1), now = System.currentTimeMillis(), next = Long.MAX_VALUE;
         am.cancel(alarm(c, old));
+        String uid = PersonalCalendar.currentUid();
+        if (!uid.equals(p.getString(OWNER, ""))) {
+            c.getSystemService(NotificationManager.class).cancel(NOTICE_ID);
+            if (!p.edit().remove(PENDING).putString(OWNER, uid).commit()) return;
+            old = -1;
+        }
         if (p.getBoolean(ENABLED, false) && allowed(c)) {
-            JSONArray items = assignments(p);
+            JSONArray items = assignments(p, uid);
             for (int i = 0; i < items.length(); i++) {
                 long at = at(items.optJSONObject(i), p);
-                if (ReminderTime.eligible(at, now, old, p.getLong(DELIVERED, -1), TimeZone.getDefault()))
+                if (ReminderTime.eligible(at, now, old, p.getLong(deliveredKey(uid), -1), TimeZone.getDefault()))
                     next = Math.min(next, at);
             }
         }
@@ -82,20 +92,21 @@ final class ReminderScheduler {
     static synchronized void receive(Context c, long scheduled) {
         SharedPreferences p = prefs(c);
         long now = System.currentTimeMillis();
-        if (!p.getBoolean(ENABLED, false) || scheduled != p.getLong(PENDING, -1)
-                || scheduled <= p.getLong(DELIVERED, -1) || scheduled > now
+        String uid = PersonalCalendar.currentUid();
+        if (!uid.equals(p.getString(OWNER, "")) || !p.getBoolean(ENABLED, false) || scheduled != p.getLong(PENDING, -1)
+                || scheduled <= p.getLong(deliveredKey(uid), -1) || scheduled > now
                 || !ReminderTime.sameDay(scheduled, now, TimeZone.getDefault()) || !allowed(c)) {
             reschedule(c); return;
         }
-        JSONArray items = assignments(p);
+        JSONArray items = assignments(p, uid);
         List<String> lines = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (at(item, p) == scheduled) lines.add(item.optString("subject") + " · " + item.optString("title"));
         }
-        if (!lines.isEmpty()) {
+        if (!lines.isEmpty() && uid.equals(PersonalCalendar.currentUid())) {
             // Persist the receipt first; duplicate broadcasts must not alert twice.
-            if (!p.edit().putLong(DELIVERED, scheduled).remove(PENDING).commit()) return;
+            if (!p.edit().putLong(deliveredKey(uid), scheduled).remove(PENDING).commit()) return;
             post(c, NOTICE_ID, "수행평가 " + lines.size() + "개 · "
                 + ReminderTime.DAYS[p.getInt("reminder_days", 0)] + "일 전", lines);
         }

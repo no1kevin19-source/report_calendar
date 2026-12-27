@@ -83,6 +83,95 @@ public class GroupUiTest {
         try(FileOutputStream out=new FileOutputStream(new File(context.getExternalFilesDir(null),name+".png"))) {bitmap.compress(Bitmap.CompressFormat.PNG,100,out);}
         catch(IOException e){throw new AssertionError(e);}bitmap.recycle();
     }
+    private Object field(Object target, String name) {
+        try {
+            java.lang.reflect.Field f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(target);
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    private void savePersonal(MainActivity a, String title) {
+        ((TextView[]) field(a, "tabs"))[2].performClick();
+        ((EditText) field(a, "titleInput")).setText(title);
+        ((EditText) field(a, "subjectInput")).setText("국어");
+        ((Spinner) field(a, "periodSpinner")).setSelection(1);
+        ((Button) field(a, "formSaveButton")).performClick();
+    }
+
+    private void checkPersonal(ActivityScenario<MainActivity> screen, String uid, String... expected) throws Exception {
+        boolean[] ready = {false};
+        for (int i = 0; i < 100; i++) {
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            screen.onActivity(a -> {
+                if (!uid.equals(field(a, "plannerUid"))) return;
+                List<String> actual = new ArrayList<>();
+                for (Object task : (List<?>) field(a, "assignments")) actual.add((String) field(task, "title"));
+                assertEquals(Arrays.asList(expected), actual);
+                assertEquals("", ((EditText) field(a, "titleInput")).getText().toString());
+                assertTrue(((List<?>) field(a, "selectedPhotos")).isEmpty());
+                ready[0] = true;
+            });
+            if (ready[0]) return;
+            Thread.sleep(50);
+        }
+        fail("Personal planner did not switch accounts");
+    }
+
+    @Test public void personalSchedulesFollowLoginButGroupStillShared() throws Exception {
+        Assume.assumeTrue("com.reportcalendar.groupqa".equals(context.getPackageName()));
+        String email = auth.getCurrentUser().getEmail();
+        String code = Tasks.await(GroupStore.invite(group,owner),20,TimeUnit.SECONDS).getString("code");
+        Map<String,Object> task = AssignmentPublication.fields("shared",owner,"그룹 발표","과학","1교시","",System.currentTimeMillis(),false);
+        Tasks.await(GroupStore.saveAssignment(group,"shared",task,owner),20,TimeUnit.SECONDS);
+        SharedPreferences p = ReminderScheduler.prefs(context);
+        p.edit().clear().commit();
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> savePersonal(a,"첫 계정 과제"));
+            checkPersonal(screen,owner,"첫 계정 과제");
+            screen.onActivity(a -> {
+                ((EditText) field(a,"titleInput")).setText("비공개 초안");
+                ((List) field(a,"selectedPhotos")).add(android.net.Uri.parse("content://example/private"));
+                p.edit().putLong(ReminderScheduler.PENDING,System.currentTimeMillis()+60000).commit();
+            });
+            screen.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+            auth.signOut();
+            screen.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+            checkPersonal(screen,"");
+            assertFalse(p.contains(ReminderScheduler.PENDING));
+            screen.onActivity(a -> savePersonal(a,"로그인 전 과제"));
+            Tasks.await(auth.createUserWithEmailAndPassword("another-"+System.nanoTime()+"@example.test","qa-only-password"),20,TimeUnit.SECONDS);
+            String other = GroupStore.uid();
+            checkPersonal(screen,other);
+            assertFalse(PersonalCalendar.save(p,owner,"[]"));
+            Tasks.await(GroupStore.join(code,other,"친구"),20,TimeUnit.SECONDS);
+            assertEquals("그룹 발표",Tasks.await(GroupStore.group(group).collection("assignments")
+                .document("shared").get(Source.SERVER),20,TimeUnit.SECONDS).getString("title"));
+            screen.onActivity(a -> savePersonal(a,"두 번째 계정 과제"));
+            screen.recreate();
+            checkPersonal(screen,other,"두 번째 계정 과제");
+            auth.signOut();
+            checkPersonal(screen,"","로그인 전 과제");
+            Tasks.await(auth.signInWithEmailAndPassword(email,"qa-only-password"),20,TimeUnit.SECONDS);
+            checkPersonal(screen,owner,"첫 계정 과제");
+        } finally { p.edit().clear().commit(); }
+    }
+
+    @Test public void legacyPersonalListIsBoundOnlyOnce() throws Exception {
+        Assume.assumeTrue("com.reportcalendar.groupqa".equals(context.getPackageName()));
+        SharedPreferences p = context.getSharedPreferences("qa_legacy_calendar",0);
+        String old = "[{\"title\":\"이전 과제\",\"photos\":[\"content://local/image\"]}]";
+        for (String uid : new String[]{owner,""}) {
+            p.edit().clear().putString("assignments",old).commit();
+            assertTrue(PersonalCalendar.prepare(p,uid));
+            assertTrue(PersonalCalendar.prepare(p,"another"));
+            assertFalse(p.contains(PersonalCalendar.key("another")));
+            assertEquals(old,p.getString(PersonalCalendar.key(uid),null));
+            assertEquals(uid.isEmpty(),p.contains("assignments"));
+        }
+        p.edit().clear().commit();
+    }
+
     @Test public void groupRenamePreservesFocusedEditorAndSelection() throws Exception {
         try (ActivityScenario<GroupActivity> screen=ActivityScenario.launch(GroupActivity.class)) {
             waitFor(screen,"그룹 열기"); screen.onActivity(a->tap(a,"그룹 열기"));
