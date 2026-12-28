@@ -15,11 +15,19 @@ public class ReminderTimeTest {
         for (int i = 0; i < 4; i++) assertEquals(date(2026, 10, 20 - ReminderTime.DAYS[i], 9, 30, zone),
             ReminderTime.trigger(due, i, "09:30", zone));
     }
+    @Test public void sameDayAndLateRegistration() {
+        long due = date(2026,12,28,0,0,zone);
+        assertEquals(date(2026,12,28,7,0,zone),ReminderTime.trigger(due,4,"07:00",zone));
+        assertFalse(ReminderTime.eligible(ReminderTime.trigger(due,0,"20:00",zone),date(2026,12,27,22,0,zone),-1,-1,zone));
+        Calendar monday = Calendar.getInstance(zone,Locale.UK);
+        monday.setTimeInMillis(due);
+        assertEquals(date(2026,12,27,0,0,zone),ReminderTime.sunday(monday).getTimeInMillis());
+    }
     @Test public void yearBoundary() {
         assertEquals(date(2025, 12, 31, 23, 59, zone), ReminderTime.trigger(date(2026, 1, 1, 0, 0, zone), 0, "23:59", zone));
     }
     @Test public void invalidSettingsDoNotSchedule() {
-        assertEquals(-1, ReminderTime.trigger(1, 4, "12:00", zone));
+        assertEquals(-1, ReminderTime.trigger(1, 5, "12:00", zone));
         assertEquals(-1, ReminderTime.trigger(1, 0, "24:00", zone));
         assertEquals(-1, ReminderTime.trigger(1, 0, null, zone));
         assertEquals(-1, ReminderTime.trigger(0, 0, "12:00", zone));

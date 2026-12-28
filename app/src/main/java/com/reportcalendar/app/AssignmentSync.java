@@ -34,7 +34,9 @@ final class AssignmentSync {
     // Check the data, not a one-time flag: restoring an older backup must also be safe.
     synchronized boolean migrate() {
         try {
-            JSONArray local = new JSONArray(prefs.getString("assignments", "[]"));
+            PersonalCalendar.Read source = PersonalCalendar.read(prefs, "");
+            // Never normalize a damaged array or discard its original bytes.
+            JSONArray local = source.damaged ? new JSONArray() : new JSONArray(source.valid);
             JSONObject queue = pending();
             boolean changed = false;
             for (int i = 0; i < local.length(); i++) {
@@ -58,8 +60,10 @@ final class AssignmentSync {
                     changed = true;
                 }
             }
-            return !changed || prefs.edit().putString("assignments", local.toString())
-                .putString("assignment_public_outbox", queue.toString()).commit();
+            if (!changed) return true;
+            SharedPreferences.Editor edit = prefs.edit().putString("assignment_public_outbox", queue.toString());
+            if (!source.damaged) edit.putString("assignments", local.toString());
+            return edit.commit();
         } catch (JSONException | IllegalStateException e) { return false; }
     }
     synchronized boolean clearOwner(String uid) {

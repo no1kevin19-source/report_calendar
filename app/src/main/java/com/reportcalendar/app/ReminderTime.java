@@ -5,7 +5,7 @@ import java.util.TimeZone;
 
 /** Calendar arithmetic preserves the chosen local clock time across DST/month boundaries. */
 final class ReminderTime {
-    static final int[] DAYS = {1, 2, 3, 7};
+    static final int[] DAYS = {1, 2, 3, 7, 0};
     static long trigger(long due, int index, String time, TimeZone zone) {
         if (due <= 0 || index < 0 || index >= DAYS.length || time == null
                 || !time.matches("([01][0-9]|2[0-3]):[0-5][0-9]")) return -1;
@@ -17,6 +17,13 @@ final class ReminderTime {
         c.set(Calendar.SECOND, 0);
         c.set(Calendar.MILLISECOND, 0);
         return c.getTimeInMillis();
+    }
+    static Calendar sunday(Calendar day) {
+        Calendar result = (Calendar) day.clone();
+        result.add(Calendar.DATE, Calendar.SUNDAY - result.get(Calendar.DAY_OF_WEEK));
+        result.set(Calendar.HOUR_OF_DAY,0); result.set(Calendar.MINUTE,0);
+        result.set(Calendar.SECOND,0); result.set(Calendar.MILLISECOND,0);
+        return result;
     }
     static boolean sameDay(long a, long b, TimeZone zone) {
         Calendar x = Calendar.getInstance(zone), y = Calendar.getInstance(zone);

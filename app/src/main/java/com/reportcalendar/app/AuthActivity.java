@@ -32,7 +32,8 @@ public class AuthActivity extends Activity {
     private TextView status;
     private boolean registering, resumed, navigating;
     private boolean openingGuest;
-    private boolean renderedGuest;
+    private boolean renderedGuest, existingLogin;
+    private String guestUid;
     private long renderedResult = -1, googleRequest;
     private CancellationSignal picker;
     private AlertDialog dialog;
@@ -51,8 +52,11 @@ public class AuthActivity extends Activity {
         openingGuest = saved != null ? saved.getBoolean("openingGuest") :
             getIntent().getBooleanExtra("startGuest", false) ||
             (flow.state.busy && "guest".equals(flow.state.kind));
-        if (openingGuest && saved == null && flow.auth.getCurrentUser() == null) flow.signInGuest();
+        boolean startGuest = openingGuest && !flow.state.busy && flow.auth.getCurrentUser() == null;
+        if (startGuest) openingGuest = false;
         registering = saved != null && saved.getBoolean("registering");
+        existingLogin = saved != null && saved.getBoolean("existingLogin");
+        if (flow.state.busy && "upgrade-email".equals(flow.state.kind)) registering = true;
         if (flow.state.busy && "register".equals(flow.state.kind)) registering = true;
         if (flow.state.accountCreated && "register".equals(flow.state.kind)) registering = false;
         if (saved != null) renderedResult = saved.getLong("renderedResult", -1);
@@ -64,6 +68,7 @@ public class AuthActivity extends Activity {
             photoPickerUid = saved.getString("photoPickerUid", "");
         }
         render();
+        if (startGuest || (saved != null && saved.getBoolean("guestPrompt"))) beginGuest();
         if (email != null) email.setText(saved != null ? saved.getString("email", flow.state.email) : flow.state.email);
     }
     @Override protected void onResume() {
@@ -80,7 +85,9 @@ public class AuthActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("registering", registering);
+        out.putBoolean("existingLogin", existingLogin);
         out.putBoolean("openingGuest", openingGuest);
+        out.putBoolean("guestPrompt", guestPrompt);
         out.putLong("renderedResult", renderedResult);
         if (email != null) out.putString("email", email.getText().toString());
         rememberProfileDraft();
@@ -112,7 +119,7 @@ public class AuthActivity extends Activity {
         if (!flow.state.busy && renderedResult != flow.state.id) {
             renderedResult = flow.state.id;
             if (isMyPage() || renderedGuest != (user != null && user.isAnonymous())) render();
-            else if ("register".equals(flow.state.kind) && flow.state.accountCreated) {
+            else if (!renderedGuest && "register".equals(flow.state.kind) && flow.state.accountCreated) {
                 registering = false; render();
                 email.setText(flow.state.email);
             }
@@ -162,12 +169,13 @@ public class AuthActivity extends Activity {
         back.setOnClickListener(v -> finish());
         toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         TextView appTitle = new TextView(this);
-        appTitle.setText("디데이 캘린더"); appTitle.setTextSize(14);
+        appTitle.setText(R.string.app_name); appTitle.setTextSize(14);
         appTitle.setTextColor(getColor(R.color.account_muted));
         toolbar.addView(appTitle);
         content.addView(toolbar);
         FirebaseUser user = flow.auth.getCurrentUser();
         renderedGuest = user != null && user.isAnonymous();
+        guestUid = renderedGuest ? user.getUid() : null;
         if (isMyPage() && user != null && !user.isAnonymous()) {
             if (!user.getUid().equals(profileUid)) { profileEditing = false; profileUid = user.getUid(); }
             heading("마이페이지", "프로필과 로그인 정보를 관리하세요.");
@@ -221,17 +229,30 @@ public class AuthActivity extends Activity {
             menuRow("계정 삭제", "본인 확인 후 계정 삭제", R.drawable.ic_close, () -> confirmAccountDeletion(user), true);
             if (!flow.pendingDeletionUid().isEmpty()) button("계정 삭제 상태 확인", false, flow::reconcileDeletion);
         } else {
-            if (renderedGuest && !registering) {
-                heading("게스트", "이 기기에서만 사용할 수 있어요. 앱을 삭제하거나 계정을 바꾸면 그룹에 다시 참여해야 할 수 있어요.");
-                button("내 그룹 보기", true, () -> openGuestGroups(false));
-                button("게스트 로그아웃", false, () -> confirmGuestSwitch(flow::signOut, "로그아웃"));
-                label("회원으로 로그인", 18).setTypeface(null, Typeface.BOLD);
+            if (renderedGuest && !registering && !existingLogin) {
+                heading("게스트", "로그아웃하거나 앱을 삭제하면 게스트 계정을 복구할 수 없어요.");
+                button("내 그룹 보기", false, () -> openGuestGroups(false));
+                label("회원으로 전환", 18).setTypeface(null, Typeface.BOLD);
+                label("새 계정을 연결하면 이 휴대폰의 개인 일정과 그룹 참여 기록을 유지할 수 있어요. 개인 일정은 다른 기기로 옮겨지지 않아요.", 14)
+                    .setTextColor(getColor(R.color.account_muted));
+                status = notice();
+                button("이메일로 회원 전환", true, () -> { registering = true; render(); syncUi(); });
+                button("Google로 회원 전환", false, () -> signInGoogle(false));
+                textAction("기존 계정으로 로그인", () -> { existingLogin = true; render(); syncUi(); });
+                textAction("게스트 로그아웃", () -> confirmGuestSwitch(flow::signOut, "로그아웃"));
+                setContentView(scroll);
+                return;
+            } else if (renderedGuest) {
+                heading(registering ? "이메일로 회원 전환" : "기존 계정으로 로그인",
+                    registering ? "가입한 적 없는 이메일을 입력해 주세요. 지금 쓰는 일정과 그룹이 유지돼요."
+                        : "기존 계정에 로그인하면 게스트 일정과 그룹 참여 기록은 이전되지 않아요.");
             } else {
                 heading(registering ? "계정 만들기" : "로그인", registering ? "내 일정 관리를 시작해 보세요." : "초대 코드가 있다면 가입 없이 참여할 수 있어요.");
-                if (!registering) button("회원가입 없이 시작하기", false, () -> {
-                    openingGuest = true;
-                    flow.signInGuest();
-                });
+                if (!registering) {
+                    button("회원가입 없이 시작하기", false, this::beginGuest);
+                    label("게스트는 로그아웃하거나 앱을 삭제하면 계정을 복구할 수 없어요.", 14)
+                        .setTextColor(getColor(R.color.account_muted));
+                }
             }
             email = field("이메일", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
             password = field("비밀번호", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -246,12 +267,15 @@ public class AuthActivity extends Activity {
                 return true;
             });
             status = notice();
-            button(registering ? "회원가입" : "이메일로 로그인", true, this::submitEmail);
+            button(registering ? (renderedGuest ? "회원 전환하기" : "회원가입") : "이메일로 로그인", true, this::submitEmail);
             if (!registering) {
                 TextView separator=label("또는",14); separator.setGravity(Gravity.CENTER); separator.setTextColor(getColor(R.color.account_muted));
                 button("Google 계정으로 로그인", false, () -> confirmGuestSwitch(() -> signInGoogle(false), "계속하기"));
             }
-            textAction(registering ? "이미 계정이 있어요 · 로그인" : "이메일로 회원가입", () -> {
+            if (renderedGuest) textAction("게스트 관리로 돌아가기", () -> {
+                existingLogin = registering = false; render(); syncUi();
+            });
+            else textAction(registering ? "이미 계정이 있어요 · 로그인" : "이메일로 회원가입", () -> {
                 String address = email.getText().toString();
                 registering = !registering; render(); email.setText(address); syncUi();
             });
@@ -350,8 +374,30 @@ public class AuthActivity extends Activity {
         }
         password.setText("");
         if (confirm != null) confirm.setText("");
-        if (registering) flow.register(address, secret);
+        if (registering && renderedGuest) flow.upgradeEmail(guestUid, address, secret);
+        else if (registering) flow.register(address, secret);
         else confirmGuestSwitch(() -> flow.signIn(address, secret), "로그인");
+    }
+    private boolean guestPrompt;
+    private void beginGuest() {
+        confirmLocalSwitch("게스트로 계속하기", () -> { openingGuest = true; flow.signInGuest(); });
+    }
+    private void confirmLocalSwitch(String title, Runnable action) {
+        android.content.SharedPreferences p = ReminderScheduler.prefs(this);
+        PersonalCalendar.Read local = PersonalCalendar.read(p,"");
+        boolean draft = p.contains(PersonalCalendar.DRAFT);
+        if (local.valid.isEmpty() && !draft && !local.damaged) { action.run(); return; }
+        guestPrompt = title.startsWith("게스트");
+        dialog = new AlertDialog.Builder(this).setTitle("로그인 전 일정 확인")
+            .setMessage("이 휴대폰에 로그인 전에 적은 과제가 " + local.valid.size() + "개 있어요."
+                + (draft ? " 작성 중인 초안도 기기에 보관했어요." : "")
+                + (local.damaged ? " 읽지 못한 일정이 있어 먼저 복구해 주세요." : "")
+                + "\n계정을 바꾸면 달력과 알림도 바뀌어요. 기존 과제의 알림은 멈추며, 홈에서 내 과제만 골라 가져올 수 있어요.")
+            .setNegativeButton("기존 일정 확인하기", (d,w) -> {
+                startActivity(new Intent(this,MainActivity.class).putExtra("reviewLocal",true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                finish();
+            })
+            .setPositiveButton(title, (d,w) -> action.run()).setOnDismissListener(d -> guestPrompt = false).show();
     }
     private void openGuestGroups(boolean join) {
         navigating = true;
@@ -360,9 +406,9 @@ public class AuthActivity extends Activity {
         finish();
     }
     private void confirmGuestSwitch(Runnable action, String title) {
-        if (!GroupStore.guest()) { action.run(); return; }
+        if (!GroupStore.guest()) { confirmLocalSwitch(title, action); return; }
         dialog = new AlertDialog.Builder(this).setTitle(title + " 전에 확인해 주세요")
-            .setMessage("로그아웃하거나 다른 계정으로 바꾸면 이 게스트 계정으로 돌아올 수 없어요. 그룹에 다시 참여하려면 새 초대 코드가 필요해요. 게스트로 저장한 개인 일정도 다시 볼 수 없어요.")
+            .setMessage("게스트 계정과 개인 일정은 다시 열 수 없고 그룹에도 다시 참여해야 해요. 유지하려면 취소하고 ‘회원으로 전환’을 선택하세요.")
             .setNegativeButton("취소", null).setPositiveButton(title, (d,w) -> action.run()).show();
     }
     private boolean hasProvider(FirebaseUser user, String name) {
@@ -425,7 +471,7 @@ public class AuthActivity extends Activity {
         if (flow.state.busy) return;
         int client = getResources().getIdentifier("default_web_client_id", "string", getPackageName());
         if (client == 0) { status.setText("지금은 Google로 로그인할 수 없어요. 이메일 로그인을 이용해 주세요."); return; }
-        googleRequest = flow.beginGoogle(deleting);
+        googleRequest = flow.beginGoogle(deleting, !deleting && renderedGuest && !existingLogin ? guestUid : null);
         if (googleRequest == 0) return;
         picker = new CancellationSignal();
         GetCredentialRequest request = new GetCredentialRequest.Builder()

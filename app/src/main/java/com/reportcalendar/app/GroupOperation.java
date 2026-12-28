@@ -27,6 +27,9 @@ final class GroupOperation {
                 busy = false; result++; success = task.isSuccessful();
                 joinedGroupId = success && task.getResult() instanceof String ? (String) task.getResult() : "";
                 message = success ? done : "처리 결과를 확인하지 못했어요. 새로고침으로 확인한 뒤 다시 시도해 주세요. 인터넷 연결, 초대 코드와 그룹 권한도 확인해 주세요.";
+                for (Throwable e = task.getException(); e != null; e = e.getCause()) {
+                    if (e instanceof GroupStore.Conflict) { message = e.getMessage(); break; }
+                }
                 notifyUi();
             });
         } catch (RuntimeException e) {

@@ -133,8 +133,13 @@ public final class GroupReminderJob extends JobService {
                 if (due == null || due < today || Boolean.TRUE.equals(task.getBoolean("complete"))) continue;
                 String key = id + "/" + task.getId();
                 remaining.remove(key);
-                long at = ReminderTime.trigger(due, days, time, zone);
                 long sent = seen.getLong(key, -1);
+                if (GroupProgress.done(c, uid, id, task.getId())) {
+                    // Keep delivery history so undo never re-announces this as a new task.
+                    update.putLong(key, Math.max(0, sent));
+                    continue;
+                }
+                long at = ReminderTime.trigger(due, days, time, zone);
                 boolean deadline = at > 0 && at <= now && at != sent && ReminderTime.sameDay(at, now, zone);
                 if (at > now && at != sent) next = Math.min(next, at);
                 update.putLong(key, deadline ? at : Math.max(0, sent));

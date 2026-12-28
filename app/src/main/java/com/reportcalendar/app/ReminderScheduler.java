@@ -50,8 +50,26 @@ final class ReminderScheduler {
     }
     private static long at(JSONObject item, SharedPreferences p) {
         if (item == null || item.optBoolean("complete", false)) return -1;
+        long override = item.optLong("extraReminder",0);
+        if (override > 0) return override;
         return ReminderTime.trigger(item.optLong("dueMillis", 0), p.getInt("reminder_days", 0),
             p.getString("reminder_time", null), TimeZone.getDefault());
+    }
+    // Only one platform alarm is armed. Later eligible tasks enter the queue, not the OS alarm.
+    static String status(Context c, JSONObject task) {
+        SharedPreferences p = prefs(c);
+        if (task.optBoolean("complete")) return "완료한 과제는 알림을 보내지 않아요.";
+        if (!p.getBoolean(ENABLED,false)) return "마감 알림이 꺼져 있어요.";
+        if (!allowed(c)) return "휴대폰에서 알림이 차단돼 있어요.";
+        long target = at(task,p), next = p.getLong(PENDING,-1);
+        String uid = PersonalCalendar.currentUid();
+        if (target <= 0) return "알림 시간을 설정해 주세요.";
+        String label = new java.text.SimpleDateFormat("M월 d일 HH:mm",Locale.KOREAN).format(new Date(target));
+        if (!ReminderTime.eligible(target,System.currentTimeMillis(),next,p.getLong(deliveredKey(uid),-1),TimeZone.getDefault()))
+            return label + " 알림 시간이 지났어요.";
+        if (!uid.equals(p.getString(OWNER,"")) || next <= 0 || next > target)
+            return "알림 예약을 확인하지 못했어요.";
+        return label + (target == next ? " 알림을 예약했어요." : " 알림 대기 중이에요.");
     }
     static synchronized void reschedule(Context c) {
         channel(c);
@@ -86,7 +104,10 @@ final class ReminderScheduler {
             if (exact(c)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, intent);
             else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, intent);
         } catch (SecurityException e) {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, intent);
+            try { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, intent); }
+            catch (RuntimeException unavailable) { p.edit().remove(PENDING).apply(); }
+        } catch (RuntimeException unavailable) {
+            p.edit().remove(PENDING).apply();
         }
     }
     static synchronized void receive(Context c, long scheduled) {
@@ -107,8 +128,7 @@ final class ReminderScheduler {
         if (!lines.isEmpty() && uid.equals(PersonalCalendar.currentUid())) {
             // Persist the receipt first; duplicate broadcasts must not alert twice.
             if (!p.edit().putLong(deliveredKey(uid), scheduled).remove(PENDING).commit()) return;
-            post(c, NOTICE_ID, "수행평가 " + lines.size() + "개 · "
-                + ReminderTime.DAYS[p.getInt("reminder_days", 0)] + "일 전", lines);
+            post(c, NOTICE_ID, "수행평가 마감 알림 " + lines.size() + "개", lines);
         }
         reschedule(c);
     }

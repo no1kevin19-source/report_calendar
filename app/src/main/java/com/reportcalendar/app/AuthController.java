@@ -117,6 +117,47 @@ final class AuthController {
                     : "로그인했어요. 내 정보가 저장됐는지는 확인하지 못했어요. ‘인증 완료 확인’을 눌러 다시 확인해 주세요."));
         });
     }
+    void upgradeEmail(String expectedUid, String address, String password) {
+        long id = begin("upgrade-email", address);
+        if (id != 0) linkGuest(id, expectedUid, EmailAuthProvider.getCredential(address, password));
+    }
+
+    // Linking must keep the UID. Signing in with a conflicting credential would orphan the guest.
+    private void linkGuest(long id, String expectedUid, AuthCredential credential) {
+        FirebaseUser guest = auth.getCurrentUser();
+        if (guest == null || !guest.isAnonymous() || !guest.getUid().equals(expectedUid)) {
+            finish(id, "게스트 계정이 바뀌었어요. 다시 확인해 주세요."); return;
+        }
+        progress(id, "link", "게스트 계정에 로그인 방법을 연결하고 있어요.");
+        guest.linkWithCredential(credential).addOnCompleteListener(linked -> {
+            if (!state.accepts(id)) return;
+            if (!linked.isSuccessful()) {
+                Exception cause = linked.getException();
+                finish(id, cause instanceof FirebaseAuthUserCollisionException
+                    ? "이미 가입된 계정이에요. 게스트 일정과 그룹을 유지하려면 다른 이메일이나 Google 계정을 선택해 주세요."
+                    : error(cause));
+                return;
+            }
+            FirebaseUser member = auth.getCurrentUser();
+            if (member == null || !expectedUid.equals(member.getUid()) || member.isAnonymous()) {
+                finish(id, "회원 전환 결과를 확인하지 못했어요. 로그인 상태를 확인해 주세요."); return;
+            }
+            String success = "회원으로 전환했어요. 개인 일정과 참여한 그룹은 그대로예요.";
+            if (!member.isEmailVerified()) {
+                progress(id, "upgrade-mail", success + "\n인증 메일을 요청하고 있어요.");
+                auth.setLanguageCode("ko");
+                Tasks.withTimeout(member.sendEmailVerification(), 15, TimeUnit.SECONDS)
+                    .addOnCompleteListener(mail -> finish(id, success + "\n"
+                        + verificationResult(member.getEmail(), mail.isSuccessful(), mail.getException())));
+            } else {
+                progress(id, "profile", success);
+                Tasks.withTimeout(CloudStore.saveProfile(FirebaseApp.getInstance(), member), 15, TimeUnit.SECONDS)
+                    .addOnCompleteListener(saved -> finish(id, success + (saved.isSuccessful() ? ""
+                        : "\n프로필 저장은 확인하지 못했어요. ‘인증 완료 확인’을 눌러 주세요.")));
+            }
+        });
+    }
+
     void register(String address, String password) {
         long id = begin("register", address);
         if (id == 0) return;
@@ -228,8 +269,11 @@ final class AuthController {
         confirmedUid = uid;
         confirmedGroups = new LinkedHashMap<>(owned);
     }
-    long beginGoogle(boolean deleting) {
-        long id = begin(deleting ? "delete" : "google", "");
+    private String googleGuestUid;
+    long beginGoogle(boolean deleting) { return beginGoogle(deleting, null); }
+    long beginGoogle(boolean deleting, String upgradeUid) {
+        long id = begin(deleting ? "delete" : upgradeUid != null ? "upgrade-google" : "google", "");
+        if (id != 0) googleGuestUid = upgradeUid;
         if (id != 0) progress(id, "picker", deleting ? "삭제할 Google 계정을 선택해 주세요." : "Google 계정을 선택해주세요.");
         return id;
     }
@@ -247,13 +291,8 @@ final class AuthController {
         if ("delete".equals(state.kind)) {
             if (user == null || user.isAnonymous()) { finish(id, "삭제할 계정으로 다시 로그인해주세요."); return; }
             reauthenticateAndDelete(id, user, credential);
-        } else if (user != null && user.isAnonymous()) {
-            user.linkWithCredential(credential).addOnCompleteListener(linked -> {
-                if (!state.accepts(id)) return;
-                if (!linked.isSuccessful() && linked.getException() instanceof FirebaseAuthUserCollisionException)
-                    completeSignIn(id, auth.signInWithCredential(credential));
-                else completeSignIn(id, linked);
-            });
+        } else if ("upgrade-google".equals(state.kind)) {
+            linkGuest(id, googleGuestUid, credential);
         } else completeSignIn(id, auth.signInWithCredential(credential));
     }
 

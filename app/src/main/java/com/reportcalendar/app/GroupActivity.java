@@ -22,6 +22,8 @@ public class GroupActivity extends Activity {
     private long selectedDay = GroupCalendar.day(System.currentTimeMillis()).getTimeInMillis();
     private boolean dayOnly, allDates, editing, tasksReady;
     private Dialog taskDialog;
+    private String openTaskId = "", editVersion = "", requestedTask = "";
+    private View conflictPanel;
     private AlertDialog inviteDialog;
     private long due = System.currentTimeMillis(), handled = -1;
     private boolean complete, active, waiting;
@@ -39,6 +41,7 @@ public class GroupActivity extends Activity {
     private final Runnable operationObserver = this::operationChanged;
     private final FirebaseAuth.AuthStateListener authWatch = auth -> {
         if (active && !uid.equals(GroupStore.uid())) {
+            requestedTask = "";
             stopWatching(); selected = null; groups.clear(); tasks.clear();
             clearDraft(); mode = "list"; groupId = ""; uid = GroupStore.uid(); waiting = false;
             groupName = code = creationId = nickname = ""; status = ""; resetCalendar();
@@ -52,9 +55,13 @@ public class GroupActivity extends Activity {
         if (state == null && uid.equals(getIntent().getStringExtra("noticeMember"))) {
             groupId = getIntent().getStringExtra("noticeGroup");
             if (groupId == null) groupId = "";
-            if (!groupId.isEmpty()) { mode = "group"; allDates = true; }
+            if (!groupId.isEmpty()) {
+                mode = "group"; allDates = true;
+                requestedTask = getIntent().getStringExtra("noticeTask");
+                if (requestedTask == null) requestedTask = "";
+            }
         }
-        if (state == null && GroupStore.guest() && getIntent().getBooleanExtra("openJoin", false)) mode = "join";
+        if (state == null && !uid.isEmpty() && getIntent().getBooleanExtra("openJoin", false)) mode = "join";
         if (state != null && uid.equals(state.getString("uid"))) {
             nickname = state.getString("nickname", "");
             mode = state.getString("mode", "list"); groupId = state.getString("group", "");
@@ -68,6 +75,7 @@ public class GroupActivity extends Activity {
             dayOnly = state.getBoolean("dayOnly");
             allDates = state.getBoolean("allDates");
             editing = state.getBoolean("editing");
+            editVersion = state.getString("editVersion","");
         }
         getWindow().setStatusBarColor(getColor(R.color.app_background));
         getWindow().setNavigationBarColor(getColor(R.color.app_background));
@@ -95,6 +103,7 @@ public class GroupActivity extends Activity {
         out.putBoolean("dayOnly", dayOnly);
         out.putBoolean("allDates", allDates);
         out.putBoolean("editing", editing);
+        out.putString("editVersion",editVersion);
         out.putString("uid", uid); out.putString("mode", mode); out.putString("group", groupId);
         out.putString("creation", creationId); out.putString("task", taskId);
         out.putString("name", groupName); out.putString("code", code);
@@ -114,7 +123,7 @@ public class GroupActivity extends Activity {
     }
     private void clearDraft() {
         nicknameInput = null;
-        editing = false; title = subject = detail = ""; taskId = ""; period = 0; complete = false; due = System.currentTimeMillis();
+        editVersion = ""; editing = false; title = subject = detail = ""; taskId = ""; period = 0; complete = false; due = System.currentTimeMillis();
         nameInput = codeInput = titleInput = subjectInput = detailInput = null; periodInput = null;
     }
     private void stopWatching() {
@@ -153,7 +162,10 @@ public class GroupActivity extends Activity {
                         || !GroupStore.members(snapshot).contains(uid)) {
                     selected = null; tasks.clear(); tasksReady = false;
                     if (inviteDialog != null) inviteDialog.dismiss();
-                    if (taskDialog != null) taskDialog.dismiss();
+                    if (taskDialog != null) {
+                        taskDialog.dismiss();
+                        Toast.makeText(this,"그룹 접근 권한이나 연결을 확인할 수 없어 상세창을 닫았어요.",Toast.LENGTH_LONG).show();
+                    }
                     if (taskWatch != null) { taskWatch.remove(); taskWatch = null; }
                     status = "그룹을 확인할 수 없어요. 인터넷 연결 또는 그룹 참여 상태를 확인해 주세요.";
                 } else {
@@ -163,10 +175,11 @@ public class GroupActivity extends Activity {
                     if (keepEditor && admin()) {
                         formGroupNote.setText(groupNotice());
                         formSave.setEnabled(!op.busy);
+                        updateConflict();
                         return;
                     }
                 }
-                render();
+                renderKeepingScroll();
             });
         }
     }
@@ -179,13 +192,64 @@ public class GroupActivity extends Activity {
                     tasks.addAll(snapshot.getDocuments());
                     Collections.sort(tasks, (a, b) -> {
                         int order = Long.compare(number(a, "dueMillis"), number(b, "dueMillis"));
-                        return order != 0 ? order : a.getString("period").compareTo(b.getString("period"));
+                        return order != 0 ? order : Integer.compare(Periods.order(a.getString("period")), Periods.order(b.getString("period")));
                     });
                     status = "";
                 } else status = "그룹 일정을 확인할 수 없어요. 인터넷 연결과 그룹 권한을 확인해 주세요.";
-                if (taskDialog != null) taskDialog.dismiss();
-                if ("group".equals(mode)) render();
+                if (taskDialog != null) {
+                    DocumentSnapshot current = findTask(openTaskId);
+                    if (current == null) {
+                        taskDialog.dismiss();
+                        Toast.makeText(this,status.isEmpty() ? "삭제된 일정이에요." : status,Toast.LENGTH_LONG).show();
+                    } else if (!GroupStore.version(current).equals(openVersion)) {
+                        taskDialog.dismiss();
+                        showTask(current);
+                    }
+                }
+                if ("group".equals(mode)) {
+                    renderKeepingScroll();
+                    if (status.isEmpty() && !requestedTask.isEmpty()) {
+                        DocumentSnapshot target = findTask(requestedTask);
+                        requestedTask = "";
+                        if (target != null) showTask(target);
+                    }
+                } else if ("form".equals(mode)) updateConflict();
             });
+    }
+    private String openVersion = "";
+    private DocumentSnapshot findTask(String id) {
+        for (DocumentSnapshot item : tasks) if (id.equals(item.getId())) return item;
+        return null;
+    }
+    private void renderKeepingScroll() {
+        int y = body.getParent() instanceof ScrollView ? ((ScrollView) body.getParent()).getScrollY() : 0;
+        render();
+        ScrollView scroll = (ScrollView) body.getParent();
+        scroll.post(() -> scroll.scrollTo(0, y));
+    }
+
+    private void updateConflict() {
+        if (!editing || conflictPanel == null || formSave == null) return;
+        if (!tasksReady) { formSave.setEnabled(false); return; }
+        LinearLayout panel = (LinearLayout) conflictPanel;
+        panel.removeAllViews();
+        DocumentSnapshot latest = findTask(taskId);
+        boolean stale = latest == null || !editVersion.equals(GroupStore.version(latest));
+        formSave.setEnabled(!stale && !awaitingServer && !op.busy);
+        if (!stale) return;
+        if (latest == null) {
+            note(panel, status.isEmpty() ? "삭제된 일정이라 저장할 수 없어요. 입력 내용은 남겨 두었어요." : status);
+            return;
+        }
+        text(panel,"다른 기기에서 수정했어요 · 최신 내용",15,true);
+        note(panel, latest.getString("title") + " · " + latest.getString("subject") + " · "
+            + latest.getString("period") + " · " + date(number(latest,"dueMillis")) + "\n" + latest.getString("detail"));
+        button(panel,"최신 내용으로 다시 열기",false, () ->
+            new AlertDialog.Builder(this).setMessage("입력 중인 내용을 버리고 최신 일정으로 바꿀까요?")
+                .setNegativeButton("취소",null).setPositiveButton("다시 열기",(d,w)-> {
+                    DocumentSnapshot current = findTask(taskId);
+                    if (current != null && admin()) edit(current);
+                }).show());
     }
     private void operationChanged() {
         if (!active || isFinishing() || isDestroyed()) return;
@@ -275,6 +339,7 @@ public class GroupActivity extends Activity {
             note(intro, "학급 초대 코드가 있나요? 닉네임만 정하면 함께 볼 수 있어요.");
             button(intro, "회원가입 없이 시작하기", true, () ->
                 startActivity(new Intent(this, AuthActivity.class).putExtra("startGuest", true)));
+            note(intro, "게스트는 로그아웃하거나 앱을 삭제하면 계정을 복구할 수 없어요.");
             button(intro, "회원 로그인", false, () -> startActivity(new Intent(this, AuthActivity.class)));
             return;
         }
@@ -403,7 +468,7 @@ public class GroupActivity extends Activity {
             codeInput.setText(value);
             codeInput.setSelection(value.length());
         });
-        note(body, guest ? "닉네임은 멤버에게 보여요. 앱을 삭제하면 다시 초대를 받아야 해요."
+        note(body, guest ? "닉네임은 멤버에게 보여요. 로그아웃이나 앱 삭제 전에 게스트 계정을 회원으로 전환해 주세요."
             : "참여하면 내 이름이 멤버에게 보여요.");
         button(body, "그룹 참여하기", true, () -> {
             remember(); String value = InviteCode.parse(code);
@@ -422,14 +487,16 @@ public class GroupActivity extends Activity {
     private void groupView() {
         Calendar day = GroupCalendar.day(selectedDay);
         int dayKey = GroupCalendar.key(day);
-        Map<Integer, Integer> counts = new HashMap<>();
+        Map<Integer, Integer> counts = new HashMap<>(), pending = new HashMap<>();
         List<DocumentSnapshot> visible = new ArrayList<>();
         for (DocumentSnapshot task : tasks) {
             int key = GroupCalendar.key(GroupCalendar.day(number(task, "dueMillis")));
             counts.put(key, counts.containsKey(key) ? counts.get(key) + 1 : 1);
+            if (!Boolean.TRUE.equals(task.getBoolean("complete")) && !GroupProgress.done(this,uid,groupId,task.getId()))
+                pending.put(key,pending.containsKey(key) ? pending.get(key)+1 : 1);
             if (allDates || (dayOnly ? key == dayKey : key / 100 == dayKey / 100)) visible.add(task);
         }
-        body.addView(new GroupCalendar(this, selectedDay, counts, (date, filterDay) -> {
+        body.addView(new GroupCalendar(this, selectedDay, counts, pending, (date, filterDay) -> {
             selectedDay = date; dayOnly = filterDay; allDates = false; render();
         }));
         LinearLayout tools = row();
@@ -448,9 +515,18 @@ public class GroupActivity extends Activity {
         if (!status.isEmpty()) button(body, "새로고침", false, this::watch);
         else if (!tasksReady) note(body, "일정을 불러오는 중이에요.");
         else if (visible.isEmpty()) note(card(body), admin() ? "아직 일정이 없어요. 아래에서 수행평가를 등록해 보세요." : "아직 일정이 없어요. 관리자가 등록하면 여기에 표시돼요.");
+        if (!visible.isEmpty()) note(body, "체크하면 이 기기에서 나에게만 제출 완료로 표시돼요.");
         for (DocumentSnapshot task : visible) {
             LinearLayout item = card(body);
             LinearLayout line = row();
+            final String user = uid, group = groupId;
+            boolean mine = GroupProgress.done(this, user, group, task.getId());
+            CheckBox check = new CheckBox(this);
+            check.setButtonTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.planner_accent)));
+            check.setContentDescription(task.getString("title") + ", 내 완료 표시");
+            check.setChecked(mine);
+            check.setSaveEnabled(false);
+            line.addView(check, dp(48), dp(48));
             LinearLayout copy = column();
             TextView title = text(copy, task.getString("title"), 16, true);
             title.setMaxLines(2);
@@ -461,18 +537,36 @@ public class GroupActivity extends Activity {
             meta.setMaxLines(2);
             meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
             line.addView(copy, weight());
-            boolean done = Boolean.TRUE.equals(task.getBoolean("complete"));
-            TextView state = badge(done ? "완료" : remaining(time));
-            if (done || time < GroupCalendar.day(System.currentTimeMillis()).getTimeInMillis()) {
-                state.setBackground(background(done ? R.color.completed : R.color.danger_soft, 14));
-                state.setTextColor(getColor(done ? R.color.planner_done : R.color.danger));
-            }
-            line.addView(state);
+            TextView state = badge("");
+            showProgress(state, task, mine);
+            check.setOnClickListener(v -> {
+                boolean checked = check.isChecked();
+                if (changeProgress(user, group, task, checked)) { showProgress(state, task, checked); renderKeepingScroll(); }
+                else check.setChecked(!checked);
+            });
+            if (getResources().getConfiguration().fontScale > 1.3f) copy.addView(state);
+            else line.addView(state);
             item.addView(line);
             item.setFocusable(true);
             item.setOnClickListener(v -> showTask(task));
             PlannerUi.feedback(item);
         }
+    }
+
+    private void showProgress(TextView badge, DocumentSnapshot task, boolean mine) {
+        long time = number(task, "dueMillis");
+        boolean closed = Boolean.TRUE.equals(task.getBoolean("complete"));
+        boolean late = !mine && !closed && time < GroupCalendar.day(System.currentTimeMillis()).getTimeInMillis();
+        badge.setText(mine ? "제출 완료" : closed ? "그룹 마감" : remaining(time));
+        badge.setBackground(background(mine ? R.color.completed : late ? R.color.danger_soft : R.color.lavender_soft, 14));
+        badge.setTextColor(getColor(mine ? R.color.planner_done : late ? R.color.danger : R.color.planner_accent));
+    }
+
+    private boolean changeProgress(String user, String group, DocumentSnapshot task, boolean mine) {
+        if (!active || selected == null || !uid.equals(user) || !groupId.equals(group) || !tasks.contains(task)
+                || !GroupProgress.set(this, user, group, task.getId(), mine)) return false;
+        GroupReminderJob.configure(this, true);
+        return true;
     }
 
     private void showTask(DocumentSnapshot task) {
@@ -484,7 +578,7 @@ public class GroupActivity extends Activity {
         panel.setBackground(background(R.color.surface_primary, 22));
         text(panel, task.getString("title"), 19, true);
         note(panel, date(time) + " · " + task.getString("period"));
-        text(panel, task.getString("subject") + " · " + (done ? "완료" : remaining(time)), 14, true);
+        text(panel, task.getString("subject") + " · " + (done ? "그룹 마감" : remaining(time)), 14, true);
         String details = task.getString("detail");
         if (details != null && !details.isEmpty()) text(panel, details, 15, false);
         ScrollView scroll = new ScrollView(this);
@@ -492,20 +586,32 @@ public class GroupActivity extends Activity {
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setContentView(scroll);
+        final String group = groupId, id = task.getId(), user = uid;
+        boolean mine = GroupProgress.done(this, user, group, id);
+        note(panel, "내 제출 표시는 이 기기에만 저장돼요. 완료한 과제는 마감 알림을 받지 않아요.");
+        button(panel, mine ? "내 제출 취소" : "내 제출 완료", true, () -> {
+            dialog.dismiss();
+            if (changeProgress(user, group, task, !mine)) {
+                renderKeepingScroll();
+            }
+        });
         if (admin()) {
-            final String group = groupId, id = task.getId(), user = uid;
-            button(panel, done ? "미완료로 변경" : "완료로 변경", true, () -> {
+            button(panel, done ? "그룹 일정 마감 취소" : "그룹 일정 마감", false, () -> {
                 dialog.dismiss();
-                if (!admin()) return;
-                Map<String, Object> data = taskFields(task, !done);
-                submit("group", "완료 상태를 변경했어요.", () -> GroupStore.saveAssignment(group, id, data, user));
+                new AlertDialog.Builder(this).setTitle(done ? "그룹 일정 마감을 취소할까요?" : "그룹 일정을 마감할까요?")
+                    .setMessage(done ? "멤버별 설정에 따라 마감 알림이 다시 적용돼요. 개인 제출 표시는 유지돼요." : "반 전체의 이 과제 알림이 멈춰요. 개인 제출 표시는 유지돼요.")
+                    .setNegativeButton("취소", null).setPositiveButton("변경", (d, w) -> {
+                        if (!active || !admin() || !group.equals(groupId) || !tasks.contains(task)) return;
+                        submit("group", "그룹 마감 상태를 변경했어요.", () ->
+                            GroupStore.closeTask(group, id, !done, user, GroupStore.version(task)));
+                    }).show();
             });
             LinearLayout edits = row();
             edits.setPadding(0,dp(8),0,0);
             edits.addView(action("수정", false, () -> { dialog.dismiss(); if (admin()) edit(task); }), weight());
             Button delete = action("삭제", false, () -> {
                 dialog.dismiss();
-                new AlertDialog.Builder(this).setTitle("그룹 일정을 삭제할까요?")
+                new AlertDialog.Builder(this).setTitle("‘" + task.getString("title") + "’ 일정을 삭제할까요?")
                     .setMessage("모든 멤버의 캘린더에서 사라져요.").setNegativeButton("취소", null)
                     .setPositiveButton("삭제", (d,w) -> {
                         if (admin() && group.equals(groupId)) submit("group", "일정을 삭제했어요.",
@@ -520,6 +626,7 @@ public class GroupActivity extends Activity {
         }
         button(panel, "닫기", false, dialog::dismiss);
         taskDialog = dialog;
+        openTaskId = id; openVersion = GroupStore.version(task);
         dialog.setOnDismissListener(d -> { if (taskDialog == dialog) taskDialog = null; });
         dialog.show();
         Window window = dialog.getWindow();
@@ -529,15 +636,11 @@ public class GroupActivity extends Activity {
         }
     }
 
-    private Map<String, Object> taskFields(DocumentSnapshot task, boolean done) {
-        return AssignmentPublication.fields(task.getId(), uid, task.getString("title"), task.getString("subject"),
-            task.getString("period"), task.getString("detail"), number(task, "dueMillis"), done);
-    }
     private void edit(DocumentSnapshot task) {
         clearDraft(); editing = true; taskId = task.getId(); title = task.getString("title"); subject = task.getString("subject"); detail = task.getString("detail");
         due = number(task, "dueMillis"); complete = Boolean.TRUE.equals(task.getBoolean("complete"));
-        String p = task.getString("period");
-        try { period = Integer.parseInt(p.replace("교시", "")); } catch (RuntimeException e) { period = 0; }
+        editVersion = GroupStore.version(task);
+        period = Periods.index(this,task.getString("period"));
         mode = "form"; render();
     }
     private String groupNotice() {
@@ -545,7 +648,15 @@ public class GroupActivity extends Activity {
     }
     private void assignmentForm() {
         formGroupNote = note(body, awaitingServer ? "연결을 확인하고 있어요. 입력한 내용은 유지돼요." : groupNotice());
+        conflictPanel = column();
+        body.addView(conflictPanel);
         titleInput = input(body, "과제명", title, false);
+        button(body, "마감일 · " + date(due), false, () -> {
+            remember(); Calendar c = Calendar.getInstance(); c.setTimeInMillis(due);
+            new DatePickerDialog(this, (v, y, m, d) -> {
+                c.clear(); c.set(y, m, d); due = c.getTimeInMillis(); render();
+            }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
+        });
         subjectInput = input(body, "과목", subject, false);
         text(body, "교시", 14, true);
         periodInput = new Spinner(this);
@@ -555,12 +666,6 @@ public class GroupActivity extends Activity {
         periodInput.setBackground(background(R.color.surface_primary, 16));
         periodInput.setEnabled(!op.busy);
         periodInput.setMinimumHeight(dp(48)); periodInput.setSelection(Math.max(0, Math.min(period, periodInput.getCount() - 1))); body.addView(periodInput);
-        button(body, "마감일 · " + date(due), false, () -> {
-            remember(); Calendar c = Calendar.getInstance(); c.setTimeInMillis(due);
-            new DatePickerDialog(this, (v, y, m, d) -> {
-                c.clear(); c.set(y, m, d); due = c.getTimeInMillis(); render();
-            }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
-        });
         detailInput = input(body, "세부 내용", detail, true);
         formSave = button(body, "그룹 일정 저장", true, () -> {
             if (!admin() || awaitingServer) return;
@@ -570,11 +675,12 @@ public class GroupActivity extends Activity {
             if (period == 0) { Toast.makeText(this, "교시를 선택해 주세요", Toast.LENGTH_SHORT).show(); return; }
             final String group = groupId, user = uid, id = taskId.isEmpty() ? GroupStore.newId() : taskId; taskId = id;
             try {
-                Map<String, Object> values = AssignmentPublication.fields(id, user, title.trim(), subject.trim(), period + "교시", detail, due, complete);
-                submit("group", "그룹 일정을 저장했어요.", () -> GroupStore.saveAssignment(group, id, values, user));
+                Map<String, Object> values = AssignmentPublication.fields(id, user, title.trim(), subject.trim(), periodInput.getSelectedItem().toString(), detail, due, complete);
+                submit("group", "그룹 일정을 저장했어요.", () -> GroupStore.writeTask(group, id, values, user, !editing, editVersion));
             } catch (IllegalArgumentException e) { Toast.makeText(this, "과제명은 200자, 과목은 100자, 내용은 10,000자 이내로 입력해 주세요", Toast.LENGTH_LONG).show(); }
         });
         if (awaitingServer) formSave.setEnabled(false);
+        updateConflict();
     }
     private void membersView() {
         Map<String, String> names = GroupStore.names(selected);
@@ -656,7 +762,10 @@ public class GroupActivity extends Activity {
         text(info, selected.getString("name"), 17, true);
         note(info, GroupStore.members(selected).size() + "명 참여 · 관리자만 일정을 등록하고 변경할 수 있어요.");
         if (admin()) button(info, "그룹 이름 변경", false, () -> rename(true));
-        if (!GroupStore.guest()) {
+        if (GroupStore.guest()) {
+            note(info, "로그아웃하거나 앱을 삭제하면 게스트 계정을 복구할 수 없어요.");
+            button(info, "회원으로 전환", false, () -> startActivity(new Intent(this, AuthActivity.class)));
+        } else {
             button(info, "초대 코드", false, this::showInvite);
             note(info, "5자리 코드는 자동으로 만료되지 않아요. 초대할 사람에게만 알려 주세요.");
             if (admin()) button(info, "초대 코드 변경", false, () -> {

@@ -18,20 +18,24 @@ final class PhotoThumbnails {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     static void load(ImageView image, Uri uri, int pixels, int placeholder) {
+        load(image,uri,pixels,placeholder,null);
+    }
+    static void load(ImageView image, Uri uri, int pixels, int placeholder, Runnable failed) {
         image.setImageResource(placeholder);
         Object request = new Object();
         image.setTag(request);
-        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) return;
+        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) { if (failed != null) failed.run(); return; }
         ContentResolver resolver = image.getContext().getApplicationContext().getContentResolver();
         WeakReference<ImageView> target = new WeakReference<>(image);
         int limit = Math.min(512, Math.max(128, pixels));
         WORKER.execute(() -> {
             if (target.get() == null) return;
             Bitmap ready = decode(resolver, uri, limit);
-            if (ready == null) return;
             MAIN.post(() -> {
                 ImageView current = target.get();
-                if (current != null && current.getTag() == request) current.setImageBitmap(ready);
+                if (current == null || current.getTag() != request) return;
+                if (ready != null) current.setImageBitmap(ready);
+                else if (failed != null) failed.run();
             });
         });
     }

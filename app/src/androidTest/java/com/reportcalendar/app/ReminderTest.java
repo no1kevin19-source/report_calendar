@@ -37,6 +37,23 @@ public class ReminderTest {
             .putString("assignments", new JSONArray().put(item).toString())
             .putLong(ReminderScheduler.PENDING, nowMinute).commit();
     }
+    @Test public void perItemStatusAndExceptionCancellation() throws Exception {
+        seed(false);
+        JSONObject first = new JSONArray(p.getString("assignments","[]")).getJSONObject(0);
+        first.put("extraReminder",nowMinute + 3600000L);
+        JSONObject second = new JSONObject(first.toString()).put("id","second").put("extraReminder",nowMinute + 7200000L);
+        p.edit().putString("assignments",new JSONArray().put(first).put(second).toString()).commit();
+        ReminderScheduler.reschedule(c);
+        assertTrue(ReminderScheduler.status(c,first).contains("예약했어요"));
+        assertTrue(ReminderScheduler.status(c,second).contains("대기"));
+        assertTrue(ReminderScheduler.status(c,second.put("extraReminder",nowMinute-60000)).contains("지났어요"));
+        first.put("complete",true);
+        assertTrue(ReminderScheduler.status(c,first).contains("완료"));
+        p.edit().putString("assignments",new JSONArray().put(first).toString()).commit();
+        ReminderScheduler.reschedule(c);
+        assertFalse(p.contains(ReminderScheduler.PENDING));
+    }
+
     @Test public void sendsAndDoesNotRepeat() throws Exception {
         seed(false); ReminderScheduler.receive(c, nowMinute);
         assertEquals(1, c.getSystemService(NotificationManager.class).getActiveNotifications().length);

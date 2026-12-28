@@ -16,7 +16,7 @@ final class GroupCalendar extends LinearLayout {
         void select(long day, boolean filter);
     }
 
-    GroupCalendar(Context context, long selection, Map<Integer, Integer> counts, Navigation navigation) {
+    GroupCalendar(Context context, long selection, Map<Integer, Integer> counts, Map<Integer,Integer> pending, Navigation navigation) {
         super(context);
         setOrientation(VERTICAL);
         setBackground(shape(R.color.surface_primary, 20));
@@ -82,14 +82,22 @@ final class GroupCalendar extends LinearLayout {
                 number.setSingleLine(true);
                 if (android.os.Build.VERSION.SDK_INT >= 26) number.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);
                 cell.addView(number, dp(32), dp(32));
+                int left = pending.containsKey(key) ? pending.get(key) : 0;
+                if (count > 0 && left == 0) {
+                    ImageView check = new ImageView(context);
+                    check.setImageResource(R.drawable.ic_check_circle_outline);
+                    check.setColorFilter(getContext().getColor(R.color.planner_done));
+                    cell.addView(check,dp(16),dp(16));
+                } else {
                 View dot = new View(context);
                 dot.setBackground(shape(R.color.planner_accent, 3));
                 dot.setVisibility(count > 0 ? VISIBLE : INVISIBLE);
                 LayoutParams dotParams = new LayoutParams(dp(5), dp(5));
                 dotParams.topMargin = dp(2);
                 cell.addView(dot, dotParams);
+                }
                 cell.setContentDescription((today == key ? "오늘, " : "") + spoken.format(day.getTime())
-                    + (holiday == null ? "" : ", " + holiday.shortName) + ", 과제 " + count + "개");
+                    + (holiday == null ? "" : ", " + holiday.shortName) + ", 과제 " + count + "개 중 " + left + "개 남음");
                 cell.setSelected(key == selected);
                 cell.setFocusable(true);
                 long time = day.getTimeInMillis();

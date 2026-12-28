@@ -91,6 +91,15 @@ public class GroupUiTest {
         } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
     }
 
+    private void awaitWrite(ActivityScenario<MainActivity> screen) {
+        boolean[] busy = {true};
+        for (int i=0;i<180;i++) {
+            screen.onActivity(a -> busy[0] = (boolean) field(a,"saving"));
+            if (!busy[0]) return;
+            android.os.SystemClock.sleep(50);
+        }
+        fail("Timed out waiting for personal schedule write");
+    }
     private void savePersonal(MainActivity a, String title) {
         ((TextView[]) field(a, "tabs"))[2].performClick();
         ((EditText) field(a, "titleInput")).setText(title);
@@ -128,6 +137,7 @@ public class GroupUiTest {
         p.edit().clear().commit();
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
             screen.onActivity(a -> savePersonal(a,"첫 계정 과제"));
+            awaitWrite(screen);
             checkPersonal(screen,owner,"첫 계정 과제");
             screen.onActivity(a -> {
                 ((EditText) field(a,"titleInput")).setText("비공개 초안");
@@ -140,6 +150,7 @@ public class GroupUiTest {
             checkPersonal(screen,"");
             assertFalse(p.contains(ReminderScheduler.PENDING));
             screen.onActivity(a -> savePersonal(a,"로그인 전 과제"));
+            awaitWrite(screen);
             Tasks.await(auth.createUserWithEmailAndPassword("another-"+System.nanoTime()+"@example.test","qa-only-password"),20,TimeUnit.SECONDS);
             String other = GroupStore.uid();
             checkPersonal(screen,other);
@@ -148,6 +159,7 @@ public class GroupUiTest {
             assertEquals("그룹 발표",Tasks.await(GroupStore.group(group).collection("assignments")
                 .document("shared").get(Source.SERVER),20,TimeUnit.SECONDS).getString("title"));
             screen.onActivity(a -> savePersonal(a,"두 번째 계정 과제"));
+            awaitWrite(screen);
             screen.recreate();
             checkPersonal(screen,other,"두 번째 계정 과제");
             auth.signOut();
@@ -157,7 +169,7 @@ public class GroupUiTest {
         } finally { p.edit().clear().commit(); }
     }
 
-    @Test public void legacyPersonalListIsBoundOnlyOnce() throws Exception {
+    @Test public void legacyListNeverAutomaticallyAssigned() throws Exception {
         Assume.assumeTrue("com.reportcalendar.groupqa".equals(context.getPackageName()));
         SharedPreferences p = context.getSharedPreferences("qa_legacy_calendar",0);
         String old = "[{\"title\":\"이전 과제\",\"photos\":[\"content://local/image\"]}]";
@@ -166,10 +178,79 @@ public class GroupUiTest {
             assertTrue(PersonalCalendar.prepare(p,uid));
             assertTrue(PersonalCalendar.prepare(p,"another"));
             assertFalse(p.contains(PersonalCalendar.key("another")));
-            assertEquals(old,p.getString(PersonalCalendar.key(uid),null));
-            assertEquals(uid.isEmpty(),p.contains("assignments"));
+            assertEquals(old,p.getString("assignments",null));
+            assertFalse(p.contains(PersonalCalendar.key(owner)));
         }
         p.edit().clear().commit();
+    }
+
+    @Test public void concurrentChangeAndDeletionDoNotResurrectGroupTask() throws Exception {
+        Map<String,Object> original = AssignmentPublication.fields("task",owner,"초안","국어","미정","첫 내용",System.currentTimeMillis(),false);
+        Tasks.await(GroupStore.saveAssignment(group,"task",original,owner),20,TimeUnit.SECONDS);
+        DocumentReference ref = GroupStore.group(group).collection("assignments").document("task");
+        String initial = GroupStore.version(Tasks.await(ref.get(Source.SERVER),15,TimeUnit.SECONDS));
+        assertFalse(initial.isEmpty());
+        try (ActivityScenario<GroupActivity> screen = ActivityScenario.launch(GroupActivity.class)) {
+            waitFor(screen,"그룹 열기");
+            screen.onActivity(a->tap(a,"그룹 열기"));
+            waitFor(screen,"초안");
+            screen.onActivity(a -> {
+                View title = find(a.getWindow().getDecorView(),"초안");
+                ((View)title.getParent().getParent().getParent()).performClick();
+            });
+            Map<String,Object> unrelated = AssignmentPublication.fields("other",owner,"둘째","영어","기타","",System.currentTimeMillis(),false);
+            Tasks.await(GroupStore.saveAssignment(group,"other",unrelated,owner),15,TimeUnit.SECONDS);
+            waitFor(screen,"둘째");
+            screen.onActivity(a -> {
+                android.app.Dialog dialog = (android.app.Dialog)field(a,"taskDialog");
+                assertTrue(dialog.isShowing());
+                find(dialog.getWindow().getDecorView(),"수정").performClick();
+                assertEquals("미정",((Spinner)field(a,"periodInput")).getSelectedItem());
+                input(a.getWindow().getDecorView(),"과제명").setText("작성 중");
+            });
+            Tasks.await(GroupStore.closeTask(group,"task",true,owner,initial),15,TimeUnit.SECONDS);
+            waitFor(screen,"다른 기기에서 수정했어요 · 최신 내용");
+            try {
+                Tasks.await(GroupStore.writeTask(group,"task",original,owner,false,initial),15,TimeUnit.SECONDS);
+                fail("Stale version accepted");
+            } catch (java.util.concurrent.ExecutionException expected) { }
+            DocumentSnapshot changed = Tasks.await(ref.get(Source.SERVER),15,TimeUnit.SECONDS);
+            assertEquals("첫 내용",changed.getString("detail"));
+            assertTrue(changed.getBoolean("complete"));
+            Tasks.await(GroupStore.deleteAssignment(group,"task",owner),15,TimeUnit.SECONDS);
+            waitFor(screen,"삭제된 일정이라 저장할 수 없어요. 입력 내용은 남겨 두었어요.");
+            screen.onActivity(a -> {
+                assertEquals("작성 중",input(a.getWindow().getDecorView(),"과제명").getText().toString());
+                assertFalse(((Button)field(a,"formSave")).isEnabled());
+            });
+            try {
+                Tasks.await(GroupStore.writeTask(group,"task",original,owner,false,GroupStore.version(changed)),15,TimeUnit.SECONDS);
+                fail("Deleted task revived");
+            } catch (java.util.concurrent.ExecutionException expected) { }
+            assertFalse(Tasks.await(ref.get(Source.SERVER),15,TimeUnit.SECONDS).exists());
+        }
+    }
+
+    @Test public void groupOnlyDeadlineAppearsOnHomeWithoutLocalCopy() throws Exception {
+        Calendar tomorrow = Calendar.getInstance(); tomorrow.add(Calendar.DATE,1);
+        Map<String,Object> task = AssignmentPublication.fields("home",owner,"학급 발표","과학","미정","",tomorrow.getTimeInMillis(),false);
+        Tasks.await(GroupStore.saveAssignment(group,"home",task,owner),15,TimeUnit.SECONDS);
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            boolean[] found={false};
+            for (int i=0;i<150&&!found[0];i++) {
+                screen.onActivity(a -> found[0]="학급 발표".contentEquals(((TextView)field(a,"nearestText")).getText()));
+                Thread.sleep(70);
+            }
+            assertTrue(found[0]);
+            screen.onActivity(a -> {
+                assertTrue(((List<?>)field(a,"assignments")).isEmpty());
+                ((TextView[])field(a,"scopes"))[1].performClick();
+                assertEquals("예정된 개인 과제가 없어요",((TextView)field(a,"nearestText")).getText().toString());
+                ((TextView[])field(a,"scopes"))[2].performClick();
+                assertEquals("학급 발표",((TextView)field(a,"nearestText")).getText().toString());
+            });
+        }
+        assertFalse(ReminderScheduler.prefs(context).contains(PersonalCalendar.key(owner)));
     }
 
     @Test public void groupRenamePreservesFocusedEditorAndSelection() throws Exception {
@@ -338,6 +419,11 @@ public class GroupUiTest {
             GroupReminderJob.deliver(context,member,results,now);
             assertEquals(0,nm.getActiveNotifications().length);
             long trigger = ReminderTime.trigger(due.getTimeInMillis(),0,"09:00",TimeZone.getDefault());
+            assertTrue(GroupProgress.set(context,member,group,"scheduled",true));
+            GroupReminderJob.deliver(context,member,results,trigger);
+            Thread.sleep(300);
+            assertEquals(0,nm.getActiveNotifications().length);
+            assertTrue(GroupProgress.set(context,member,group,"scheduled",false));
             GroupReminderJob.deliver(context,member,results,trigger);
             assertNotice(nm,"그룹 마감 알림 1개");
             nm.cancelAll();
@@ -371,6 +457,128 @@ public class GroupUiTest {
         }
         fail("Notification missing: "+expected);
     }
+    private void waitForAuth() throws Exception {
+        android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        boolean[] busy = {true};
+        for (int i=0;i<200;i++) {
+            runner.runOnMainSync(() -> busy[0] = AuthController.get(context).state.busy);
+            if (!busy[0]) return;
+            Thread.sleep(100);
+        }
+        fail("Auth request did not finish");
+    }
+
+    @Test public void guestUpgradePreservesUidMembershipAndLocalProgress() throws Exception {
+        assertEquals("com.reportcalendar.groupqa",context.getPackageName());
+        String occupied = auth.getCurrentUser().getEmail();
+        String code = Tasks.await(GroupStore.invite(group,owner),20,TimeUnit.SECONDS).getString("code");
+        auth.signOut();
+        Tasks.await(auth.signInAnonymously(),20,TimeUnit.SECONDS);
+        String uid = GroupStore.uid();
+        Tasks.await(GroupStore.join(code,uid,"별이"),20,TimeUnit.SECONDS);
+        try (ActivityScenario<MainActivity> main = ActivityScenario.launch(MainActivity.class)) {
+            main.onActivity(a -> savePersonal(a,"첫 과제"));
+            awaitWrite(main);
+            checkPersonal(main,uid,"첫 과제");
+        }
+        assertTrue(GroupProgress.set(context,uid,group,"task",true));
+        android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        runner.runOnMainSync(() -> {
+            AuthController flow = AuthController.get(context);
+            long id = flow.beginGoogle(false,uid);
+            flow.cancelPicker(id);
+            assertFalse(flow.state.busy);
+            flow.upgradeEmail(uid,occupied,"qa-only-password");
+        });
+        waitForAuth();
+        assertTrue(GroupStore.guest());
+        assertEquals(uid,GroupStore.uid());
+        String address = "upgrade-"+System.nanoTime()+"@example.test";
+        android.app.Instrumentation.ActivityMonitor monitor = runner.addMonitor(MyPageActivity.class.getName(),null,false);
+        try (ActivityScenario<AuthActivity> login = ActivityScenario.launch(AuthActivity.class)) {
+            login.onActivity(a -> {
+                View root = a.getWindow().getDecorView();
+                assertNotNull(find(root,"로그아웃하거나 앱을 삭제하면 게스트 계정을 복구할 수 없어요."));
+                assertNotNull(find(root,"Google로 회원 전환"));
+                find(root,"이메일로 회원 전환").performClick();
+            });
+            login.recreate();
+            login.onActivity(a -> {
+                View root = a.getWindow().getDecorView();
+                input(root,"이메일").setText(address);
+                input(root,"비밀번호").setText("qa-only-password");
+                input(root,"비밀번호 확인").setText("qa-only-password");
+                find(root,"회원 전환하기").performClick();
+            });
+            waitForAuth();
+            android.app.Activity page = runner.waitForMonitorWithTimeout(monitor,10000);
+            assertNotNull("Member should reach My Page",page);
+            runner.runOnMainSync(page::finish);
+        } finally { runner.removeMonitor(monitor); }
+        assertEquals(uid,GroupStore.uid());
+        assertFalse(GroupStore.guest());
+        assertFalse(auth.getCurrentUser().isEmailVerified());
+        assertNull(emulatorDocument("users/"+uid,null));
+        auth.signOut();
+        Tasks.await(auth.signInWithEmailAndPassword(address,"qa-only-password"),20,TimeUnit.SECONDS);
+        assertEquals(uid,GroupStore.uid());
+        assertEquals("별이",GroupStore.names(Tasks.await(GroupStore.group(group).get(Source.SERVER),15,TimeUnit.SECONDS)).get(uid));
+        assertTrue(GroupProgress.done(context,uid,group,"task"));
+        try (ActivityScenario<MainActivity> main = ActivityScenario.launch(MainActivity.class)) {
+            checkPersonal(main,uid,"첫 과제");
+        }
+    }
+
+    @Test public void guestCanCancelJoinThenSelectPersonalTasksOnlyOnce() throws Exception {
+        assertEquals("com.reportcalendar.groupqa",context.getPackageName());
+        SharedPreferences p = ReminderScheduler.prefs(context);
+        auth.signOut();
+        String local = "[{\"id\":\"m\",\"title\":\"내 과제\"},{\"id\":\"n\",\"title\":\"남의 과제\"}]";
+        p.edit().clear().putString("assignments",local).commit();
+        try (ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
+            screen.onActivity(a -> {
+                ((TextView[])field(a,"tabs"))[2].performClick();
+                ((EditText)field(a,"titleInput")).setText("보관할 초안");
+            });
+        }
+        assertTrue(p.contains(PersonalCalendar.DRAFT));
+        android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor = runner.addMonitor(GroupActivity.class.getName(),null,false);
+        try (ActivityScenario<AuthActivity> screen=ActivityScenario.launch(AuthActivity.class)) {
+            screen.onActivity(a -> {
+                find(a.getWindow().getDecorView(),"회원가입 없이 시작하기").performClick();
+                android.app.AlertDialog prompt = (android.app.AlertDialog)field(a,"dialog");
+                assertTrue(prompt.isShowing());
+                assertNull(auth.getCurrentUser());
+                prompt.getButton(-1).performClick();
+            });
+            android.app.Activity groupPage = runner.waitForMonitorWithTimeout(monitor,20000);
+            assertNotNull(groupPage);
+            runner.runOnMainSync(groupPage::finish);
+        } finally { runner.removeMonitor(monitor); }
+        try (ActivityScenario<MainActivity> screen=ActivityScenario.launch(MainActivity.class)) {
+            checkPersonal(screen,GroupStore.uid());
+            screen.onActivity(a -> {
+                ((Button)field(a,"importButton")).performClick();
+                android.app.AlertDialog pick = (android.app.AlertDialog)field(a,"importDialog");
+                pick.getListView().performItemClick(null,0,0);
+                pick.getButton(-1).performClick();
+            });
+            runner.waitForIdleSync();
+            awaitWrite(screen);
+            checkPersonal(screen,GroupStore.uid(),"내 과제");
+            screen.onActivity(a -> {
+                ((Button)field(a,"importButton")).performClick();
+                android.app.AlertDialog pick = (android.app.AlertDialog)field(a,"importDialog");
+                assertEquals(1,pick.getListView().getCount());
+                pick.getButton(-3).performClick();
+            });
+            runner.waitForIdleSync();
+            screen.onActivity(a -> assertEquals("보관할 초안",((EditText)field(a,"titleInput")).getText().toString()));
+            assertEquals(local,p.getString("assignments",""));
+        } finally { p.edit().clear().commit(); }
+    }
+
     @Test public void guestJoinsWithNicknameAndReadsCalendar() throws Exception {
         String code = Tasks.await(GroupStore.invite(group,owner),20,TimeUnit.SECONDS).getString("code");
         Map<String,Object> task = AssignmentPublication.fields("guest-task",owner,"학급 발표","과학","1교시","",System.currentTimeMillis(),false);
@@ -412,6 +620,30 @@ public class GroupUiTest {
                 tap(a,"그룹 참여하기");
             });
             waitFor(screen,"학급 발표");
+            screen.onActivity(a -> {
+                View title = find(a.getWindow().getDecorView(),"학급 발표");
+                LinearLayout row = (LinearLayout) title.getParent().getParent();
+                CheckBox check = (CheckBox) row.getChildAt(0);
+                assertFalse(check.isChecked());
+                check.performClick();
+                assertTrue(check.isChecked());
+                assertNotNull(find(row,"제출 완료"));
+                assertTrue(GroupProgress.done(context,uid,group,"guest-task"));
+                assertFalse(GroupProgress.done(context,owner,group,"guest-task"));
+                assertFalse(GroupProgress.done(context,uid,"other","guest-task"));
+            });
+            assertEquals(Boolean.FALSE,Tasks.await(GroupStore.group(group).collection("assignments")
+                .document("guest-task").get(Source.SERVER),15,TimeUnit.SECONDS).getBoolean("complete"));
+            screen.recreate();
+            waitFor(screen,"제출 완료");
+            screen.onActivity(a -> {
+                View title = find(a.getWindow().getDecorView(),"학급 발표");
+                ((View)title.getParent().getParent().getParent()).performClick();
+                android.app.Dialog dialog = (android.app.Dialog) field(a,"taskDialog");
+                assertNull(find(dialog.getWindow().getDecorView(),"그룹 일정 마감"));
+                find(dialog.getWindow().getDecorView(),"내 제출 취소").performClick();
+                assertFalse(GroupProgress.done(context,uid,group,"guest-task"));
+            });
             screen.onActivity(a -> {
                 assertNull(find(a.getWindow().getDecorView(),"그룹 수행평가 등록"));
                 tap(a,"설정");

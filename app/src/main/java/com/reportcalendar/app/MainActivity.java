@@ -1,6 +1,7 @@
 package com.reportcalendar.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.Dialog;
 import android.app.TimePickerDialog;
@@ -95,7 +96,22 @@ public class MainActivity extends Activity {
     private static final int HOME = 0, MONTH = 1, FORM = 2, GROUP = 3, REMINDERS = 4;
     private static final int WEEK = 0, UPCOMING = 1, DONE = 2;
     private int page, returnPage, filter;
-    private LinearLayout bottomBar, formActions, weekStrip, dayAgenda;
+    private static final int ALL = 0, PERSONAL = 1, CLASS = 2;
+    private int scope;
+    private final HomeGroups homeGroups = new HomeGroups();
+    private final List<Assignment> shared = new ArrayList<>();
+    private final TextView[] scopes = new TextView[3];
+    private TextView groupStatus;
+    private Button importButton, recoverButton, resumeDraft;
+    private LinearLayout recentSubjects;
+    private String loadedJson;
+    private boolean damaged, saving;
+    private String groupMessage = "";
+    private Uri reconnecting;
+    private AlertDialog importDialog;
+    private LinearLayout bottomBar, formActions, dayAgenda;
+    private WeekStrip weekStrip;
+    private View appHeader;
     private LinearLayout undoBar;
     private TextView undoText;
     private Button undoButton, reminderSave, reminderOff;
@@ -176,6 +192,8 @@ public class MainActivity extends Activity {
             waitingForPhoto = savedInstanceState.getBoolean("waiting_for_photo");
             restoreTransientState(savedInstanceState);
             filter = savedInstanceState.getInt("agenda_filter", WEEK);
+            scope = savedInstanceState.getInt("scope",ALL);
+            reconnecting = savedInstanceState.getParcelable("reconnect");
             // Restore the current page before rendering so entering FORM doesn't overwrite its origin.
             page = savedInstanceState.getInt("planner_page", HOME);
             returnPage = savedInstanceState.getInt("editor_origin", HOME);
@@ -209,6 +227,7 @@ public class MainActivity extends Activity {
         firebaseAuth.addAuthStateListener(accountWatch);
         AuthController.get(this).foreground();
         updateAccount();
+        homeGroups.start(plannerUid, this::updateGroups);
         AssignmentSync.get(this).observe(publicationObserver);
         AssignmentSync.get(this).retry();
         ReminderScheduler.reschedule(this);
@@ -223,8 +242,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getBooleanExtra("reviewLocal",false) && checkAccount()) {
+            scope = PERSONAL;
+            filter = UPCOMING;
+            refreshHome();
+            showPage(HOME);
+        }
+    }
+
     @Override
     protected void onPause() {
+        homeGroups.stop();
+        if (titleInput != null && !saving) keepDraft();
         firebaseAuth.removeAuthStateListener(accountWatch);
         AssignmentSync.get(this).unobserve(publicationObserver);
         super.onPause();
@@ -238,6 +269,12 @@ public class MainActivity extends Activity {
         outState.putInt("planner_page", page);
         outState.putInt("editor_origin", returnPage);
         outState.putInt("agenda_filter", filter);
+        outState.putInt("scope",scope);
+        outState.putParcelable("reconnect",reconnecting);
+        putDraft(outState);
+    }
+
+    private void putDraft(Bundle outState) {
         outState.putString(STATE_TITLE, titleInput == null ? "" : titleInput.getText().toString());
         outState.putString(STATE_CUSTOM_SUBJECT, subjectInput.getText().toString());
         outState.putInt(STATE_PERIOD_INDEX, periodSpinner == null ? 0 : periodSpinner.getSelectedItemPosition());
@@ -273,7 +310,8 @@ public class MainActivity extends Activity {
         screen.setBackgroundColor(color(R.color.app_background));
         screen.setFitsSystemWindows(true);
         getWindow().setNavigationBarColor(android.os.Build.VERSION.SDK_INT >= 27 ? Color.WHITE : color(R.color.charcoal));
-        screen.addView(buildHeader());
+        appHeader = buildHeader();
+        screen.addView(appHeader);
         rootScrollView = new ScrollView(this);
         rootScrollView.setFillViewport(true);
         rootScrollView.setVerticalScrollBarEnabled(false);
@@ -313,9 +351,10 @@ public class MainActivity extends Activity {
         bottomBar.setBackgroundColor(Color.WHITE);
         bottomBar.setElevation(dp(5));
         addTab(HOME, "홈", R.drawable.ic_home_outline, () -> showPage(HOME));
-        addTab(MONTH, "캘린더", R.drawable.ic_event_outline, () -> showPage(MONTH));
+        addTab(MONTH, largeText() ? "달력" : "캘린더", R.drawable.ic_event_outline, () -> showPage(MONTH));
         addTab(FORM, "등록", R.drawable.ic_add_outline, () -> {
             if (editingAssignmentId != null || hasDraftChanges()) showPage(FORM);
+            else if (prefs.contains(PersonalCalendar.DRAFT + plannerUid)) restoreDraft(plannerUid);
             else if (page == MONTH) openNewAssignment((Calendar) selectedCalendarDay.clone());
             else openFormAndScroll();
         });
@@ -334,7 +373,9 @@ public class MainActivity extends Activity {
         logo.setBackground(roundRect(color(R.color.planner_accent), 0, dp(11)));
         logo.setPadding(dp(5), dp(5), dp(5), dp(5));
         header.addView(logo, new LinearLayout.LayoutParams(dp(34), dp(34)));
-        TextView title = text("디데이 캘린더", 17, color(R.color.text_primary), Typeface.BOLD);
+        TextView title = text(getString(R.string.app_name), largeText() ? 12 : 17, color(R.color.text_primary), Typeface.BOLD);
+        if (largeText() && getResources().getConfiguration().screenWidthDp < 350)
+            title.setText(getString(R.string.app_name).replace(' ', '\n'));
         title.setPadding(dp(8), 0, dp(4), 0);
         if (getResources().getConfiguration().screenWidthDp < 360 || getResources().getConfiguration().fontScale > 1.2f)
             header.removeView(logo);
@@ -367,7 +408,7 @@ public class MainActivity extends Activity {
         TextView tab = text(label, 12, color(R.color.text_secondary), Typeface.BOLD);
         tab.setGravity(Gravity.CENTER);
         tab.setMinimumHeight(dp(54));
-        tab.setSingleLine(true);
+        tab.setMaxLines(2);
         if (android.os.Build.VERSION.SDK_INT >= 26) tab.setAutoSizeTextTypeUniformWithConfiguration(10, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         tab.setPadding(0, dp(4), 0, dp(4));
         tab.setCompoundDrawablePadding(dp(3));
@@ -398,10 +439,12 @@ public class MainActivity extends Activity {
         formSection.setVisibility(page == FORM ? View.VISIBLE : View.GONE);
         formActions.setVisibility(page == FORM ? View.VISIBLE : View.GONE);
         bottomBar.setVisibility(page == FORM ? View.GONE : View.VISIBLE);
+        appHeader.setVisibility(page == FORM && (largeText() || getResources().getConfiguration().screenHeightDp < 420)
+                ? View.GONE : View.VISIBLE);
         if (page == FORM) showFormBody();
         if (page == REMINDERS) reminderBody.setVisibility(View.VISIBLE);
-        boolean draft = editingAssignmentId != null || hasDraftChanges();
-        tabs[FORM].setText(draft ? "이어쓰기" : "등록");
+        boolean draft = editingAssignmentId != null || hasDraftChanges() || prefs.contains(PersonalCalendar.DRAFT+plannerUid);
+        tabs[FORM].setText(draft ? (getResources().getConfiguration().fontScale > 1.3f ? "계속" : "이어쓰기") : "등록");
         tabs[FORM].setContentDescription(draft ? "수행평가 이어쓰기" : "수행평가 등록");
         for (int i = 0; i < tabs.length; i++) {
             TextView tab = tabs[i];
@@ -434,6 +477,7 @@ public class MainActivity extends Activity {
     }
 
     private void leavePage() {
+        if (saving) return;
         showPage(page == FORM ? returnPage : HOME);
     }
 
@@ -447,20 +491,47 @@ public class MainActivity extends Activity {
         LinearLayout summary = row();
         summary.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout words = column();
-        dateHeading = text("", getResources().getConfiguration().screenWidthDp < 350 ? 22 : 25, color(R.color.text_primary), Typeface.BOLD);
+        dateHeading = text("", largeText() ? 18 : getResources().getConfiguration().screenWidthDp < 350 ? 22 : 25, color(R.color.text_primary), Typeface.BOLD);
         words.addView(dateHeading);
         brandSubtitle = text("", 14, color(R.color.text_secondary), Typeface.NORMAL);
         brandSubtitle.setPadding(0, dp(5), dp(4), 0);
         words.addView(brandSubtitle);
         summary.addView(words, flexible());
-        ImageButton search = iconImageButton(R.drawable.ic_find, "내 수행평가 검색", Color.WHITE, color(R.color.text_primary));
+        ImageButton search = iconImageButton(R.drawable.ic_find, "개인 과제 검색", Color.WHITE, color(R.color.text_primary));
         search.setOnClickListener(v -> openSearch());
         summary.addView(search, dp(48), dp(48));
         summary.setPadding(0,0,0,dp(16));
         dashboard.addView(summary);
-        weekStrip = row();
+        weekStrip = new WeekStrip(this);
         weekStrip.setPadding(0, 0, 0, dp(14));
-        dashboard.addView(weekStrip);
+        dashboard.addView(weekStrip, new LinearLayout.LayoutParams(-1,-2));
+        recoverButton = secondaryButton("저장 오류 · 정상 과제 복구하기");
+        recoverButton.setOnClickListener(v -> showRecovery());
+        dashboard.addView(recoverButton);
+        resumeDraft = secondaryButton("기기에 보관한 초안 이어쓰기");
+        resumeDraft.setOnClickListener(v -> restoreDraft(plannerUid));
+        dashboard.addView(resumeDraft);
+        if (!plannerUid.isEmpty()) {
+            LinearLayout source = row();
+            String[] labels = {"전체","개인","그룹"};
+            for (int i=0;i<labels.length;i++) {
+                int index = i;
+                TextView tab = text(labels[i],14,color(R.color.text_primary),Typeface.BOLD);
+                tab.setGravity(Gravity.CENTER);
+                tab.setMinimumHeight(dp(48));
+                tab.setFocusable(true);
+                tab.setOnClickListener(v -> { scope = index; refreshHome(); });
+                source.addView(tab,flexible());
+                scopes[i] = tab;
+            }
+            dashboard.addView(source);
+            groupStatus = text("",14,color(R.color.text_secondary),Typeface.NORMAL);
+            groupStatus.setMinimumHeight(dp(48));
+            groupStatus.setGravity(Gravity.CENTER);
+            groupStatus.setOnClickListener(v -> homeGroups.start(plannerUid,this::updateGroups));
+            dashboard.addView(groupStatus);
+            groupMessage = "그룹 일정 확인 중";
+        }
 
         nearestCard = surfaceCard(color(R.color.planner_hero), 0);
         PlannerUi.feedback(nearestCard);
@@ -472,7 +543,7 @@ public class MainActivity extends Activity {
         nearestBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
         nearestBadge.setBackground(pill(Color.WHITE, 0));
         top.addView(nearestBadge);
-        TextView label = text("다가오는 수행평가", 13, Color.WHITE, Typeface.BOLD);
+        TextView label = text(largeText() ? "다음 마감" : "다가오는 수행평가", 13, Color.WHITE, Typeface.BOLD);
         label.setPadding(dp(8), 0, 0, 0);
         top.addView(label, flexible());
         LinearLayout hero = row();
@@ -508,6 +579,12 @@ public class MainActivity extends Activity {
         overdueCard.setFocusable(true);
         PlannerUi.feedback(overdueCard);
         dashboard.addView(overdueCard);
+        Button openGroup = secondaryButton(plannerUid.isEmpty() ? "초대 코드로 참여" : "우리 반 일정 보기");
+        openGroup.setOnClickListener(v -> startActivity(new Intent(this,GroupActivity.class)));
+        dashboard.addView(openGroup);
+        importButton = secondaryButton("로그인 전 일정 확인하기");
+        importButton.setOnClickListener(v -> showImport());
+        dashboard.addView(importButton);
         return dashboard;
     }
 
@@ -516,6 +593,7 @@ public class MainActivity extends Activity {
         LinearLayout head = row();
         head.setGravity(Gravity.CENTER_VERTICAL);
         formHeading = sectionTitle("수행평가 등록");
+        if (largeText()) formHeading.setTextSize(15);
         head.addView(formHeading, flexible());
         FrameLayout close = closeButtonTarget("작성 내용 유지하고 닫기", color(R.color.surface_soft), color(R.color.text_primary));
         close.setOnClickListener(v -> leavePage());
@@ -529,6 +607,30 @@ public class MainActivity extends Activity {
         titleInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
         formBody.addView(label("과제명"));
         formBody.addView(titleInput);
+
+        dueDateButton = secondaryButton("마감일 선택");
+        dueDateButton.setOnClickListener(view -> pickDate());
+        formBody.addView(label("마감일"));
+        formBody.addView(dueDateButton);
+        LinearLayout quick = row();
+        String[] dayLabels = {"오늘", "내일", largeText() ? "7일 뒤" : "일주일 뒤"};
+        for (int i = 0; i < dayLabels.length; i++) {
+            final int offset = i == 2 ? 7 : i;
+            TextView chip = text(dayLabels[i], largeText() ? 12 : 14, color(R.color.text_secondary), Typeface.BOLD);
+            chip.setMinimumHeight(dp(48));
+            chip.setGravity(Gravity.CENTER);
+            chip.setFocusable(true);
+            chip.setOnClickListener(v -> {
+                selectedDueDate = startOfToday();
+                selectedDueDate.add(Calendar.DATE, offset);
+                updateDueDate();
+            });
+            quickDates[i] = chip;
+            LinearLayout.LayoutParams params = flexible();
+            params.setMargins(i == 0 ? 0 : dp(6), dp(6), 0, 0);
+            quick.addView(chip, params);
+        }
+        formBody.addView(quick);
 
         subjectInput = editText("예: 통합과학");
         subjectInput.setSingleLine(true);
@@ -567,29 +669,11 @@ public class MainActivity extends Activity {
             }
         });
 
-        dueDateButton = secondaryButton("마감일 선택");
-        dueDateButton.setOnClickListener(view -> pickDate());
-        formBody.addView(label("마감일"));
-        formBody.addView(dueDateButton);
-        LinearLayout quick = row();
-        String[] dayLabels = {"오늘", "내일", "일주일 뒤"};
-        for (int i = 0; i < dayLabels.length; i++) {
-            final int offset = i == 2 ? 7 : i;
-            TextView chip = text(dayLabels[i], 14, color(R.color.text_secondary), Typeface.BOLD);
-            chip.setMinimumHeight(dp(48));
-            chip.setGravity(Gravity.CENTER);
-            chip.setFocusable(true);
-            chip.setOnClickListener(v -> {
-                selectedDueDate = startOfToday();
-                selectedDueDate.add(Calendar.DATE, offset);
-                updateDueDate();
-            });
-            quickDates[i] = chip;
-            LinearLayout.LayoutParams params = flexible();
-            params.setMargins(i == 0 ? 0 : dp(6), dp(6), 0, 0);
-            quick.addView(chip, params);
-        }
-        formBody.addView(quick);
+        HorizontalScrollView recent = new HorizontalScrollView(this);
+        recentSubjects = row();
+        recent.addView(recentSubjects);
+        formBody.addView(recent);
+        refreshSubjects();
 
         detailInput = editText("준비물, 제출 방법 등");
         detailInput.setContentDescription("세부 내용");
@@ -603,7 +687,7 @@ public class MainActivity extends Activity {
         retryPublication.setOnClickListener(view -> AssignmentSync.get(this).retry());
         formBody.addView(retryPublication);
 
-        Button photoButton = secondaryButton("사진 업로드");
+        Button photoButton = secondaryButton("사진 첨부");
         photoButton.setCompoundDrawablesWithIntrinsicBounds(tintedDrawable(R.drawable.ic_photo, color(R.color.text_primary)), null, null, null);
         photoButton.setCompoundDrawablePadding(dp(8));
         photoButton.setOnClickListener(view -> pickPhotos());
@@ -765,7 +849,7 @@ public class MainActivity extends Activity {
         notice.setPadding(0, dp(12), 0, dp(8));
         reminderBody.addView(notice);
 
-        reminderDaySpinner = spinner(new String[]{"1일 전", "2일 전", "3일 전", "7일 전"});
+        reminderDaySpinner = spinner(new String[]{"1일 전", "2일 전", "3일 전", "7일 전", "마감 당일"});
         reminderDaySpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -938,14 +1022,16 @@ public class MainActivity extends Activity {
             assignment = new Assignment();
             assignment.id = java.util.UUID.randomUUID().toString();
         } else {
-            assignment = findAssignmentById(editingAssignmentId);
-            if (assignment == null) {
+            Assignment original = findAssignmentById(editingAssignmentId);
+            if (original == null) {
                 Toast.makeText(this, "수정할 수행평가를 찾을 수 없습니다", Toast.LENGTH_SHORT).show();
                 editingAssignment = null;
                 editingAssignmentId = null;
                 updateFormMode();
                 return;
             }
+            assignment = original.copy();
+            if (assignment.dueMillis != selectedDueDate.getTimeInMillis()) assignment.extraReminder = 0;
         }
         assignment.title = title;
         assignment.subject = subject;
@@ -957,25 +1043,27 @@ public class MainActivity extends Activity {
             assignment.photos.add(uri.toString());
         }
 
-        if (isNewAssignment) {
-            assignments.add(assignment);
-        }
-
-        if (!saveAssignments()) {
-            loadAssignments();
-            Toast.makeText(this, "저장하지 못했어요. 입력 내용은 유지되니 다시 시도해 주세요", Toast.LENGTH_LONG).show();
-            return;
-        }
-        editingAssignment = null;
-        editingAssignmentId = null;
-        clearForm();
-        updateFormMode();
-        refreshUi();
-        if (page == FORM && returnPage == MONTH) selectDay(startOfDay(assignment.dueMillis));
-        else if (!assignment.complete && assignment.dueMillis >= startOfToday().getTimeInMillis()) filter = UPCOMING;
-        refreshWeek();
-        leavePage();
-        Toast.makeText(this, "휴대폰에 저장했어요", Toast.LENGTH_LONG).show();
+        List<Assignment> next = new ArrayList<>(assignments);
+        if (isNewAssignment) next.add(assignment);
+        else next.set(next.indexOf(findAssignmentById(assignment.id)),assignment);
+        persist(next, () -> {
+            editingAssignment = null;
+            editingAssignmentId = null;
+            rememberSubject(subject);
+            clearForm();
+            updateFormMode();
+            if (page == FORM && returnPage == MONTH) {
+                selectedCalendarDay = startOfDay(assignment.dueMillis);
+                visibleMonth = (Calendar) selectedCalendarDay.clone();
+                visibleMonth.set(Calendar.DATE,1);
+            } else if (!assignment.complete && assignment.dueMillis >= startOfToday().getTimeInMillis()) {
+                filter = UPCOMING;
+                if (scope == CLASS) scope = ALL;
+            }
+            refreshUi();
+            leavePage();
+            savedNotice(assignment);
+        });
     }
 
     private void updateDueDate() {
@@ -1035,7 +1123,7 @@ public class MainActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("image/*");
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, reconnecting == null);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         waitingForPhoto = true;
         startActivityForResult(Intent.createChooser(intent, getString(R.string.photo_chooser_title)), PHOTO_REQUEST_CODE);
@@ -1047,6 +1135,7 @@ public class MainActivity extends Activity {
         if (requestCode != PHOTO_REQUEST_CODE || !waitingForPhoto) return;
         waitingForPhoto = false;
         if (!plannerUid.equals(PersonalCalendar.currentUid()) || resultCode != RESULT_OK || data == null) {
+            reconnecting = null;
             return;
         }
 
@@ -1058,6 +1147,7 @@ public class MainActivity extends Activity {
         } else if (data.getData() != null) {
             persistAndAddPhoto(data.getData());
         }
+        reconnecting = null;
         refreshPhotoStatusText();
         refreshPhotoPreview();
     }
@@ -1066,9 +1156,12 @@ public class MainActivity extends Activity {
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Exception ignored) {
-            // Some providers do not allow persistable grants.
+            Toast.makeText(this,"이 사진은 계속 읽을 수 없어요. 기기에 저장한 뒤 다시 선택해 주세요.",Toast.LENGTH_LONG).show();
+            return;
         }
-        selectedPhotos.add(uri);
+        int index = selectedPhotos.indexOf(reconnecting);
+        if (index >= 0) selectedPhotos.set(index,uri);
+        else selectedPhotos.add(uri);
     }
 
     private void refreshPhotoPreview() {
@@ -1082,13 +1175,21 @@ public class MainActivity extends Activity {
             thumbnail.setPadding(0, 0, dp(8), 0);
 
             ImageView image = new ImageView(this);
-            PhotoThumbnails.load(image, uri, dp(88), R.drawable.ic_photo);
+
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             image.setContentDescription("선택한 사진 미리보기");
             image.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
             image.setClipToOutline(true);
             image.setOnClickListener(view -> openPhoto(uri));
             thumbnail.addView(image, new FrameLayout.LayoutParams(dp(88), dp(88)));
+            PhotoThumbnails.load(image, uri, dp(88), R.drawable.ic_photo, () -> {
+                if (isDestroyed() || thumbnail.getParent() != photoPreviewList) return;
+                Button retry = compactButton("다시 연결");
+                retry.setContentDescription("사진 다시 연결");
+                retry.setPadding(0,0,0,0);
+                retry.setOnClickListener(v -> { reconnecting = uri; pickPhotos(); });
+                thumbnail.addView(retry,new FrameLayout.LayoutParams(dp(88),dp(48),Gravity.BOTTOM));
+            });
 
             ImageView removeButton = closeVisual(color(R.color.danger),Color.WHITE);
             FrameLayout removeTarget = iconTouchTarget(removeButton, dp(24), "첨부사진 삭제");
@@ -1116,10 +1217,55 @@ public class MainActivity extends Activity {
         photoCountText.setText(selectedPhotos.isEmpty() ? "사진을 여러 장 첨부할 수 있어요" : selectedPhotos.size() + "장 선택됨");
     }
 
-    private void refreshUi() {
+    private void updateGroups(java.util.Map<String,HomeGroups.Group> groups, String message) {
+        shared.clear();
+        groupMessage = message;
+        for (String id : groups.keySet()) {
+            HomeGroups.Group group = groups.get(id);
+            for (com.google.firebase.firestore.DocumentSnapshot doc : group.tasks) {
+                Assignment task = new Assignment();
+                task.groupId = id; task.id = doc.getId();
+                task.title = doc.getString("title"); task.period = doc.getString("period");
+                task.subject = group.name + " · " + doc.getString("subject");
+                Long due = doc.getLong("dueMillis");
+                if (due == null) continue;
+                task.dueMillis = startOfDay(due).getTimeInMillis();
+                task.complete = Boolean.TRUE.equals(doc.getBoolean("complete")) || GroupProgress.done(this,plannerUid,id,task.id);
+                shared.add(task);
+            }
+        }
+        refreshHome();
+    }
+
+    private List<Assignment> homeItems() {
+        if (scope == PERSONAL || plannerUid.isEmpty()) return assignments;
+        if (scope == CLASS) return shared;
+        List<Assignment> items = new ArrayList<>(assignments);
+        items.addAll(shared);
+        return items;
+    }
+    private boolean missingGroups() { return scope != PERSONAL && !groupMessage.isEmpty(); }
+
+    private void refreshHome() {
+        recoverButton.setVisibility(damaged ? View.VISIBLE : View.GONE);
+        resumeDraft.setVisibility(prefs.contains(PersonalCalendar.DRAFT + plannerUid) && !hasDraftChanges() ? View.VISIBLE : View.GONE);
+        importButton.setVisibility(!plannerUid.isEmpty() && (prefs.contains(PersonalCalendar.DRAFT)
+            || !"[]".equals(prefs.getString(PersonalCalendar.LOCAL,"[]"))) ? View.VISIBLE : View.GONE);
+        if (groupStatus != null) {
+            groupStatus.setVisibility(missingGroups() ? View.VISIBLE : View.GONE);
+            groupStatus.setText(groupMessage);
+            for (int i=0;i<scopes.length;i++) {
+                scopes[i].setSelected(i == scope);
+                scopes[i].setBackground(pill(i == scope ? color(R.color.lavender) : Color.TRANSPARENT,0));
+            }
+        }
         refreshHeaderSummary();
         refreshNearest();
         refreshWeek();
+    }
+
+    private void refreshUi() {
+        refreshHome();
         refreshCalendar();
         refreshReminderSummary();
         updateDueDate();
@@ -1129,7 +1275,7 @@ public class MainActivity extends Activity {
         Assignment nearestUpcoming = null;
         List<Assignment> overdueItems = new ArrayList<>();
         long today = startOfToday().getTimeInMillis();
-        for (Assignment assignment : assignments) {
+        for (Assignment assignment : homeItems()) {
             if (assignment.complete) {
                 continue;
             }
@@ -1145,10 +1291,15 @@ public class MainActivity extends Activity {
 
         if (nearestUpcoming == null) {
             nearestBadge.setText("새 일정");
-            nearestText.setText("예정된 과제가 없어요");
-            nearestMetaText.setText("수행평가 등록하기  →");
-            nearestCard.setOnClickListener(v -> openFormAndScroll());
-            nearestCard.setContentDescription("예정된 과제 없음, 수행평가 등록");
+            boolean groupOnly = scope == CLASS;
+            nearestText.setText(missingGroups() ? groupMessage : groupOnly ? "예정된 그룹 과제가 없어요"
+                : scope == PERSONAL || plannerUid.isEmpty() ? "예정된 개인 과제가 없어요" : "예정된 과제가 없어요");
+            nearestMetaText.setText(groupOnly ? "우리 반 일정 보기" : "내 과제 등록");
+            nearestCard.setOnClickListener(v -> {
+                if (groupOnly) startActivity(new Intent(this,GroupActivity.class));
+                else openFormAndScroll();
+            });
+            nearestCard.setContentDescription(nearestText.getText() + ", " + nearestMetaText.getText());
         } else {
             Assignment target = nearestUpcoming;
             nearestText.setText(target.title);
@@ -1176,55 +1327,98 @@ public class MainActivity extends Activity {
     }
 
     private void refreshHeaderSummary() {
-        Calendar weekStart = startOfToday();
-        weekStart.set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY);
+        Calendar weekStart = ReminderTime.sunday(startOfToday());
         Calendar weekEnd = (Calendar) weekStart.clone();
-        weekEnd.add(Calendar.DAY_OF_MONTH, 6);
+        weekEnd.add(Calendar.DAY_OF_MONTH, 7);
         long today = startOfToday().getTimeInMillis();
         int weekCount = 0;
         int upcomingCount = 0;
-        for (Assignment assignment : assignments) {
+        for (Assignment assignment : homeItems()) {
             if (assignment.complete) {
                 continue;
             }
-            if (assignment.dueMillis >= weekStart.getTimeInMillis() && assignment.dueMillis <= weekEnd.getTimeInMillis()) {
+            if (assignment.dueMillis >= weekStart.getTimeInMillis() && assignment.dueMillis < weekEnd.getTimeInMillis()) {
                 weekCount++;
             }
             if (assignment.dueMillis >= today) {
                 upcomingCount++;
             }
         }
-        dateHeading.setText(new SimpleDateFormat("M월 d일 EEEE", Locale.KOREAN).format(today));
-        brandSubtitle.setText("이번 주 미완료 " + weekCount + "개  ·  예정 " + upcomingCount + "개");
+        dateHeading.setText(new SimpleDateFormat(largeText() ? "M.d (E)" : "M월 d일 EEEE", Locale.KOREAN).format(today));
+        String separator = largeText() ? "\n" : "  ·  ";
+        brandSubtitle.setText(missingGroups() ? "확인된 일정만 표시 중"
+                : "이번 주 미완료 " + weekCount + "개" + separator + "예정 " + upcomingCount + "개");
     }
 
     private int compareDue(Assignment a, Assignment b) {
         int result = Long.compare(a.dueMillis, b.dueMillis);
-        return result == 0 ? a.period.compareTo(b.period) : result;
+        return result == 0 ? Integer.compare(Periods.order(a.period), Periods.order(b.period)) : result;
     }
 
-    private List<Assignment> itemsOn(Calendar date) {
+    private List<Assignment> itemsOn(Calendar date) { return itemsOn(date, assignments); }
+    private List<Assignment> itemsOn(Calendar date, List<Assignment> source) {
         List<Assignment> items = new ArrayList<>();
         long start = date.getTimeInMillis();
         Calendar end = (Calendar) date.clone();
         end.add(Calendar.DATE, 1);
-        for (Assignment item : assignments) {
+        for (Assignment item : source) {
             if (item.dueMillis >= start && item.dueMillis < end.getTimeInMillis()) items.add(item);
         }
         Collections.sort(items, this::compareDue);
         return items;
     }
 
+    private boolean largeText() {
+        return getResources().getConfiguration().fontScale > 1.35f;
+    }
+
+    // Keep all seven targets on screen, using two rows when 48dp per day won't fit.
+    private static final class WeekStrip extends ViewGroup {
+        private final int gap, minimum;
+        private int firstRow, rowHeight;
+
+        WeekStrip(Context context) {
+            super(context);
+            float density = getResources().getDisplayMetrics().density;
+            gap = Math.round(4 * density);
+            minimum = (int)Math.ceil(48 * density);
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec);
+            firstRow = width >= minimum * 7 + gap * 6 ? 7 : 4;
+            rowHeight = minimum;
+            for (int i = 0; i < getChildCount(); i++) {
+                int count = i < firstRow ? firstRow : 3;
+                View tile = getChildAt(i);
+                tile.measure(MeasureSpec.makeMeasureSpec((width + gap) / count - gap, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                rowHeight = Math.max(rowHeight, tile.getMeasuredHeight());
+            }
+            setMeasuredDimension(width, (firstRow == 7 ? rowHeight : 2 * rowHeight + gap) + getPaddingBottom());
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            for (int i = 0; i < getChildCount(); i++) {
+                boolean top = i < firstRow;
+                int x = (getWidth() + gap) * (top ? i : i - firstRow) / (top ? firstRow : 3);
+                int y = top ? 0 : rowHeight + gap;
+                View tile = getChildAt(i);
+                tile.layout(x, y, x + tile.getMeasuredWidth(), y + rowHeight);
+            }
+        }
+    }
+
     private void refreshWeek() {
         weekList.removeAllViews();
         weekStrip.removeAllViews();
         Calendar today = startOfToday();
-        Calendar cursor = (Calendar) today.clone();
-        cursor.add(Calendar.DATE, 1 - cursor.get(Calendar.DAY_OF_WEEK));
+        Calendar cursor = ReminderTime.sunday(today);
+        List<Assignment> home = homeItems();
         List<Assignment> items = new ArrayList<>();
         for (int i = 0; i < 7; i++) {
             Calendar day = (Calendar) cursor.clone();
-            List<Assignment> dayItems = itemsOn(day);
+            List<Assignment> dayItems = itemsOn(day,home);
             if (filter == WEEK) items.addAll(dayItems);
             boolean current = today.getTimeInMillis() == day.getTimeInMillis();
             int ink = current ? Color.WHITE : calendarDateColor(true, i == 0, i == 6, holidayInfo(day) != null);
@@ -1242,14 +1436,16 @@ public class MainActivity extends Activity {
             dot.setVisibility(dayItems.isEmpty() ? View.INVISIBLE : View.VISIBLE);
             tile.addView(dot, dp(5), dp(5));
             tile.setFocusable(true);
-            tile.setContentDescription((current ? "오늘, " : "") + dateFormat.format(day.getTime()) + ", 과제 " + dayItems.size() + "개, 캘린더 보기");
+            tile.setContentDescription((current ? "오늘, " : "") + dateFormat.format(day.getTime()) + ", " + taskCount(dayItems) + ", 캘린더 보기");
             tile.setOnClickListener(v -> {
+                if (scope != PERSONAL && !shared.isEmpty()) {
+                    showAssignmentListDialog(dateFormat.format(day.getTime()),taskCount(dayItems),dayItems);
+                    return;
+                }
                 selectDay(day);
                 showPage(MONTH);
             });
-            LinearLayout.LayoutParams params = flexible();
-            if (i != 0) params.leftMargin = dp(4);
-            weekStrip.addView(tile, params);
+            weekStrip.addView(tile, new ViewGroup.LayoutParams(-2,-2));
             cursor.add(Calendar.DATE, 1);
         }
         for (int i = 0; i < filters.length; i++) {
@@ -1258,15 +1454,15 @@ public class MainActivity extends Activity {
             filters[i].setTextColor(color(i == filter ? R.color.planner_accent : R.color.text_secondary));
         }
         if (filter != WEEK) {
-            for (Assignment item : assignments) {
+            for (Assignment item : home) {
                 if (filter == DONE ? item.complete : !item.complete && item.dueMillis >= today.getTimeInMillis()) items.add(item);
             }
             Collections.sort(items, (a, b) -> filter == DONE ? compareDue(b, a) : compareDue(a, b));
         }
         String label = filter == WEEK ? "이번 주 수행평가" : filter == DONE ? "완료한 수행평가" : "예정된 수행평가";
-        listHeading.setText(label + "  " + items.size() + "개");
+        listHeading.setText(missingGroups() ? label + " · 확인 중" : label + "  " + items.size() + "개");
         if (items.isEmpty()) {
-            TextView empty = text(filter == WEEK ? "이번 주에 등록된 과제가 없어요."
+            TextView empty = text(missingGroups() ? groupMessage : filter == WEEK ? "이번 주에 등록된 과제가 없어요."
                 : filter == DONE ? "완료한 과제가 여기에 모여요." : "다가오는 과제가 없어요.",
                 15, color(R.color.text_secondary), Typeface.NORMAL);
             empty.setPadding(dp(12), dp(24), dp(12), dp(24));
@@ -1274,7 +1470,17 @@ public class MainActivity extends Activity {
             empty.setBackground(roundRect(Color.WHITE, 0, dp(18)));
             weekList.addView(empty);
         }
-        for (Assignment item : items) weekList.addView(assignmentRow(item));
+        addAgendaPage(items,0);
+    }
+
+    private void addAgendaPage(List<Assignment> items,int start) {
+        int end = Math.min(items.size(),start+30);
+        for (int i=start;i<end;i++) weekList.addView(assignmentRow(items.get(i)));
+        if (end < items.size()) {
+            Button more = secondaryButton("일정 더 보기");
+            more.setOnClickListener(v -> { weekList.removeView(more); addAgendaPage(items,end); });
+            weekList.addView(more);
+        }
     }
 
     private void refreshCalendar() {
@@ -1363,7 +1569,7 @@ public class MainActivity extends Activity {
         number.setSingleLine(true);
         if (android.os.Build.VERSION.SDK_INT >= 26)
             number.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);
-        cell.addView(number, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        cell.addView(number, new LinearLayout.LayoutParams(-1, dp(32)));
 
         if (holiday != null && inVisibleMonth) {
             TextView holidayLabel = text(holiday.shortName, 9, color(R.color.calendar_holiday), Typeface.BOLD);
@@ -1391,22 +1597,25 @@ public class MainActivity extends Activity {
             dot.setBackground(circle(color(allComplete ? R.color.planner_done : R.color.planner_accent)));
             LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(6), dp(6));
             dotParams.topMargin = holiday != null && inVisibleMonth ? dp(3) : dp(5);
-            cell.addView(dot, dotParams);
+            if (allComplete) {
+                ImageView check = new ImageView(this);
+                check.setImageDrawable(tintedDrawable(R.drawable.ic_check_circle_outline,color(R.color.planner_done)));
+                cell.addView(check, dp(16),dp(16));
+            } else cell.addView(dot, dotParams);
         }
         Calendar clickedDay = (Calendar) day.clone();
         cell.setFocusable(true);
         cell.setSelected(isSelected);
         cell.setContentDescription((isToday ? "오늘, " : "") + dateFormat.format(day.getTime())
-            + (holiday == null ? "" : ", " + holiday.shortName) + ", 과제 " + dayAssignments.size() + "개");
-        cell.setOnClickListener(view -> {
-            selectDay(clickedDay);
-            if (dayAssignments.size() == 1) {
-                showDetail(dayAssignments.get(0));
-            } else if (dayAssignments.size() > 1) {
-                showAssignmentsForDay(dayAssignments);
-            }
-        });
+            + (holiday == null ? "" : ", " + holiday.shortName) + ", " + taskCount(dayAssignments));
+        cell.setOnClickListener(view -> selectDay(clickedDay));
         return cell;
+    }
+
+    private String taskCount(List<Assignment> tasks) {
+        int left = 0;
+        for (Assignment task : tasks) if (!task.complete) left++;
+        return "과제 " + tasks.size() + "개 중 " + left + "개 남음";
     }
 
     private Dialog openSearch() {
@@ -1420,8 +1629,8 @@ public class MainActivity extends Activity {
         ImageButton back = iconImageButton(R.drawable.ic_chevron_left, "검색 닫기", Color.TRANSPARENT, color(R.color.text_primary));
         back.setOnClickListener(v -> dialog.dismiss());
         bar.addView(back,dp(48),dp(48));
-        EditText query = editText("과제명, 과목, 내용");
-        query.setContentDescription("내 수행평가 검색");
+        EditText query = editText("개인 과제 검색");
+        query.setContentDescription("개인 과제 검색");
         query.setSingleLine(true);
         query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         bar.addView(query, flexible());
@@ -1450,11 +1659,7 @@ public class MainActivity extends Activity {
             Collections.sort(matches, (a,b) -> a.complete == b.complete ? compareDue(a,b) : a.complete ? 1 : -1);
             count.setText(matches.isEmpty() ? (key.isEmpty() ? "아직 저장된 과제가 없어요." : "검색 결과가 없어요. 다른 단어를 입력해 보세요.")
                 : (key.isEmpty() ? "내 과제 전체" : "검색 결과") + "  " + matches.size() + "개");
-            for (Assignment item : matches) {
-                View result = assignmentRow(item, false);
-                result.setOnClickListener(v -> { dialog.dismiss(); showDetail(item); });
-                results.addView(result);
-            }
+            addSearchPage(matches,0,results,dialog);
             scroll.scrollTo(0,0);
         };
         query.addTextChangedListener(new android.text.TextWatcher() {
@@ -1473,6 +1678,21 @@ public class MainActivity extends Activity {
         query.requestFocus();
         dialog.show();
         return dialog;
+    }
+
+    private void addSearchPage(List<Assignment> matches, int start, LinearLayout results, Dialog dialog) {
+        int end = Math.min(matches.size(),start+25);
+        for (int i=start;i<end;i++) {
+            Assignment item = matches.get(i);
+            View result = assignmentRow(item,false);
+            result.setOnClickListener(v -> { dialog.dismiss(); showDetail(item); });
+            results.addView(result);
+        }
+        if (end < matches.size()) {
+            Button more = secondaryButton("검색 결과 더 보기");
+            more.setOnClickListener(v -> { results.removeView(more); addSearchPage(matches,end,results,dialog); });
+            results.addView(more);
+        }
     }
 
     private View assignmentRow(Assignment item) {
@@ -1521,7 +1741,7 @@ public class MainActivity extends Activity {
             status.setPadding(0,dp(4),0,0);
             copy.addView(status);
         } else line.addView(status, -2, -2);
-        if (quickAction) {
+        if (quickAction && item.groupId == null) {
             ImageButton toggle = iconImageButton(item.complete ? R.drawable.ic_check_circle_outline : R.drawable.ic_pending,
                 item.title + (item.complete ? " 미완료로 변경" : " 완료로 변경"), Color.TRANSPARENT,
                 color(item.complete ? R.color.planner_done : R.color.text_secondary));
@@ -1541,23 +1761,19 @@ public class MainActivity extends Activity {
         if (findAssignmentById(item.id) != item) return;
         undoBar.removeCallbacks(hideUndo);
         undoBar.setVisibility(View.GONE);
-        item.complete = !item.complete;
-        if (!saveAssignments()) {
-            loadAssignments();
+        Assignment changed = item.copy();
+        changed.complete = !item.complete;
+        if (changed.complete) changed.extraReminder = 0;
+        List<Assignment> next = new ArrayList<>(assignments);
+        next.set(next.indexOf(item),changed);
+        persist(next, () -> {
             refreshUi();
-            Toast.makeText(this,"저장하지 못했어요",Toast.LENGTH_SHORT).show();
-            return;
-        }
-        refreshUi();
-        if (!allowUndo) return;
-        undoText.setText(item.complete ? "완료했어요" : "미완료로 변경했어요");
-        undoButton.setOnClickListener(v -> toggleCompletion(item,false));
-        undoBar.setVisibility(View.VISIBLE);
-        undoBar.postDelayed(hideUndo, 6500);
-    }
-
-    private void showAssignmentsForDay(List<Assignment> dayAssignments) {
-        showAssignmentListDialog("이 날짜의 수행평가", dayAssignments.size() + "개의 일정이 있어요", dayAssignments);
+            if (!allowUndo) return;
+            undoText.setText(changed.complete ? "완료했어요" : "미완료로 변경했어요");
+            undoButton.setOnClickListener(v -> toggleCompletion(changed,false));
+            undoBar.setVisibility(View.VISIBLE);
+            undoBar.postDelayed(hideUndo,6500);
+        });
     }
 
     private void showAssignmentListDialog(String titleValue, String subtitleValue, List<Assignment> items) {
@@ -1657,6 +1873,11 @@ public class MainActivity extends Activity {
     }
 
     private void showDetail(Assignment assignment) {
+        if (assignment.groupId != null) {
+            startActivity(new Intent(this,GroupActivity.class).putExtra("noticeMember",plannerUid)
+                .putExtra("noticeGroup",assignment.groupId).putExtra("noticeTask",assignment.id));
+            return;
+        }
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
@@ -1760,7 +1981,10 @@ public class MainActivity extends Activity {
         LinearLayout photos = row();
         for (String photo : attachments) {
             ImageView image = new ImageView(this);
-            PhotoThumbnails.load(image, Uri.parse(photo), dp(92), R.drawable.ic_photo);
+            PhotoThumbnails.load(image, Uri.parse(photo), dp(92), R.drawable.ic_photo, () -> {
+                image.setContentDescription("사진을 열 수 없어요. 수정 화면에서 다시 연결하세요.");
+                image.setOnClickListener(v -> Toast.makeText(this,"수정 화면에서 ‘사진 다시 연결’을 선택해 주세요.",Toast.LENGTH_LONG).show());
+            });
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             image.setContentDescription("첨부사진 크게 보기");
             image.setBackground(roundRect(color(R.color.surface_soft), 0, dp(16)));
@@ -1781,31 +2005,31 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(22), dp(22), dp(22), dp(22));
         card.setBackground(roundRect(color(R.color.surface_primary), 0, dp(26)));
-        card.addView(text("정말로 삭제하시겠습니까?", 20, color(R.color.text_primary), Typeface.BOLD));
+        card.addView(text("‘" + assignment.title + "’ 과제를 삭제할까요?", 20, color(R.color.text_primary), Typeface.BOLD));
         TextView message = text("삭제하면 되돌릴 수 없어요.", 14, color(R.color.text_secondary), Typeface.NORMAL);
         message.setPadding(0, dp(10), 0, dp(20));
         card.addView(message);
         LinearLayout actions = row();
         Button cancel = actionButton("취소", color(R.color.surface_soft), color(R.color.text_primary));
         cancel.setOnClickListener(view -> confirm.dismiss());
-        actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(52), 1));
+        actions.addView(cancel, new LinearLayout.LayoutParams(0, -2, 1));
         Button delete = actionButton("삭제", color(R.color.danger), Color.WHITE);
         delete.setOnClickListener(view -> {
-            assignments.remove(assignment);
-            if (!saveAssignments()) {
-                loadAssignments();
-                Toast.makeText(this, "삭제하지 못했어요", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            refreshUi();
-            confirm.dismiss();
-            parentDialog.dismiss();
+            List<Assignment> next = new ArrayList<>(assignments);
+            if (!next.remove(assignment)) return;
+            persist(next,()-> {
+                refreshUi();
+                confirm.dismiss();
+                parentDialog.dismiss();
+            });
         });
-        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(52), 1);
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, -2, 1);
         deleteParams.leftMargin = dp(8);
         actions.addView(delete, deleteParams);
         card.addView(actions);
-        confirm.setContentView(card);
+        ScrollView content = new ScrollView(this);
+        content.addView(card);
+        confirm.setContentView(content);
         confirm.show();
         styleCenteredDialog(confirm, 0.88f, 400);
     }
@@ -1815,8 +2039,11 @@ public class MainActivity extends Activity {
             showPage(FORM);
             return;
         }
-        Runnable loadEditForm = () -> loadAssignmentIntoForm(assignment);
-        if (hasDraftChanges() && (editingAssignmentId == null || !editingAssignmentId.equals(assignment.id))) {
+        Runnable loadEditForm = () -> {
+            prefs.edit().remove(PersonalCalendar.DRAFT+plannerUid).apply();
+            loadAssignmentIntoForm(assignment);
+        };
+        if ((hasDraftChanges() || prefs.contains(PersonalCalendar.DRAFT+plannerUid)) && (editingAssignmentId == null || !editingAssignmentId.equals(assignment.id))) {
             showDiscardDraftDialog(loadEditForm);
             return;
         }
@@ -1867,7 +2094,7 @@ public class MainActivity extends Activity {
         TextView mainLabel = eyebrow("주요 화면");
         mainLabel.setPadding(0, dp(28), 0, dp(8));
         panel.addView(mainLabel);
-        panel.addView(sideMenuButton(R.drawable.ic_find, "내 수행평가 검색", dialog, this::openSearch));
+        panel.addView(sideMenuButton(R.drawable.ic_find, "개인 과제 검색", dialog, this::openSearch));
         panel.addView(sideMenuButton(R.drawable.ic_week, "이번 주 수행평가", dialog, () -> scrollTo(weekSection)));
         panel.addView(sideMenuButton(R.drawable.ic_calendar, "캘린더 보기", dialog, () -> scrollTo(calendarSection)));
         panel.addView(sideMenuButton(R.drawable.ic_group_outline, "내 그룹 · 그룹 일정", dialog,
@@ -1951,11 +2178,37 @@ public class MainActivity extends Activity {
             showFormBody();
             scrollTo(formSection);
         };
-        if (hasDraftChanges()) {
+        if (hasDraftChanges() || prefs.contains(PersonalCalendar.DRAFT + plannerUid)) {
             showDiscardDraftDialog(openNewForm);
             return;
         }
         openNewForm.run();
+    }
+
+    private void rememberSubject(String subject) {
+        JSONArray list = new JSONArray().put(subject);
+        for (String old : subjects()) if (!subject.equals(old) && list.length()<4) list.put(old);
+        prefs.edit().putString("subjects."+plannerUid,list.toString()).apply();
+        refreshSubjects();
+    }
+    private List<String> subjects() {
+        List<String> recent = new ArrayList<>();
+        try {
+            JSONArray list = new JSONArray(prefs.getString("subjects."+plannerUid,"[]"));
+            for (int i=0;i<list.length();i++) recent.add(list.getString(i));
+        } catch (JSONException ignored) { }
+        return recent;
+    }
+    private void refreshSubjects() {
+        recentSubjects.removeAllViews();
+        for (String name : subjects()) {
+            Button chip = compactButton(name);
+            chip.setMaxWidth(dp(150));
+            chip.setMaxLines(1);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setOnClickListener(v -> subjectInput.setText(name));
+            recentSubjects.addView(chip);
+        }
     }
 
     private void showFormBody() {
@@ -2009,6 +2262,8 @@ public class MainActivity extends Activity {
     }
 
     private void clearForm(Calendar due) {
+        prefs.edit().remove(PersonalCalendar.DRAFT + plannerUid).apply();
+        resumeDraft.setVisibility(View.GONE);
         titleInput.setText("");
         detailInput.setText("");
         subjectInput.setText("");
@@ -2255,23 +2510,168 @@ public class MainActivity extends Activity {
     }
 
     private void loadAssignments() {
+        PersonalCalendar.Read data = PersonalCalendar.read(prefs,plannerUid);
+        loadedJson = data.raw;
+        damaged = data.damaged;
         assignments.clear();
         try {
-            JSONArray array = new JSONArray(prefs.getString(PersonalCalendar.key(plannerUid), "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                assignments.add(Assignment.fromJson(array.getJSONObject(i)));
-            }
-        } catch (JSONException ignored) {
-            assignments.clear();
-        }
+            for (JSONObject task : data.valid) assignments.add(Assignment.fromJson(task));
+        } catch (JSONException invalid) { damaged = true; }
     }
 
-    private boolean saveAssignments() {
-        JSONArray array = new JSONArray();
-        for (Assignment item : assignments) array.put(item.toJson());
-        if (!PersonalCalendar.save(prefs, plannerUid, array.toString())) return false;
-        ReminderScheduler.reschedule(this);
-        return true;
+    private void showRecovery() {
+        PersonalCalendar.Read data = PersonalCalendar.read(prefs,plannerUid);
+        String[] titles = new String[data.valid.size()];
+        for (int i=0;i<titles.length;i++) titles[i] = data.valid.get(i).optString("title");
+        AlertDialog.Builder prompt = new AlertDialog.Builder(this)
+            .setTitle("일부 과제를 읽지 못했어요 · 저장 잠금")
+            .setNegativeButton("닫기",null);
+        if (titles.length == 0) prompt.setMessage("원본을 보존했어요. 복구 가능한 항목이 없어 저장을 중단했어요.");
+        else prompt.setItems(titles,null).setPositiveButton("정상 항목 " + titles.length + "개 복구",(d,w) -> {
+            if (PersonalCalendar.recover(prefs,plannerUid,data)) {
+                AssignmentSync.get(this).migrate();
+                loadAssignments();
+                ReminderScheduler.reschedule(this);
+                refreshUi();
+                Toast.makeText(this,"원본을 따로 보관하고 정상 과제를 복구했어요.",Toast.LENGTH_LONG).show();
+            } else Toast.makeText(this,"복구하지 못했어요. 다시 확인해 주세요.",Toast.LENGTH_LONG).show();
+        });
+        prompt.show();
+    }
+
+    // Callers replace modified objects rather than mutating the list shown on screen.
+    private void persist(List<Assignment> next, Runnable success) {
+        if (saving || !checkAccount()) return;
+        if (damaged) { showRecovery(); return; }
+        saving = true;
+        formSaveButton.setEnabled(false);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        String before = loadedJson;
+        Context app = getApplicationContext();
+        PersonalCalendar.WRITER.execute(() -> {
+            JSONArray array = new JSONArray();
+            for (Assignment item : next) array.put(item.toJson());
+            String json = array.toString();
+            boolean ok = before.equals(prefs.getString(PersonalCalendar.key(plannerUid),"[]"))
+                && PersonalCalendar.save(prefs,plannerUid,json);
+            if (ok) {
+                try { ReminderScheduler.reschedule(app); }
+                catch (RuntimeException failure) { prefs.edit().remove(ReminderScheduler.PENDING).apply(); }
+            }
+            runOnUiThread(() -> {
+                saving = false;
+                if (isDestroyed() || isFinishing()) return;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                formSaveButton.setEnabled(true);
+                if (!checkAccount()) return;
+                if (!ok) {
+                    loadAssignments();
+                    refreshUi();
+                    Toast.makeText(this,"저장하지 못했어요. 입력 내용을 확인하고 다시 시도해 주세요.",Toast.LENGTH_LONG).show();
+                    return;
+                }
+                assignments.clear(); assignments.addAll(next);
+                loadedJson = json;
+                success.run();
+            });
+        });
+    }
+
+    private void keepDraft() {
+        String key = PersonalCalendar.DRAFT + plannerUid;
+        if (!hasDraftChanges()) return;
+        try {
+            JSONObject data = new JSONObject().put("title",titleInput.getText().toString())
+                .put("subject",subjectInput.getText().toString()).put("detail",detailInput.getText().toString())
+                .put("period",periodSpinner.getSelectedItemPosition()).put("due",selectedDueDate.getTimeInMillis())
+                .put("initial",initialDueMillis).put("edit",editingAssignmentId);
+            JSONArray photos = new JSONArray();
+            for (Uri uri : selectedPhotos) photos.put(uri.toString());
+            prefs.edit().putString(key,data.put("photos",photos).toString()).apply();
+        } catch (JSONException e) { Toast.makeText(this,"초안을 보관하지 못했어요.",Toast.LENGTH_LONG).show(); }
+    }
+
+    private void restoreDraft(String owner) {
+        if (!checkAccount() || (!owner.isEmpty() && !owner.equals(plannerUid))) return;
+        Runnable restore = () -> {
+            try {
+                JSONObject data = new JSONObject(prefs.getString(PersonalCalendar.DRAFT + owner,""));
+                Bundle b = new Bundle();
+                b.putString(STATE_TITLE,data.getString("title"));
+                b.putString(STATE_CUSTOM_SUBJECT,data.getString("subject"));
+                b.putString(STATE_DETAIL,data.getString("detail"));
+                b.putInt(STATE_PERIOD_INDEX,data.getInt("period"));
+                b.putLong(STATE_DUE_MILLIS,data.getLong("due"));
+                b.putLong(STATE_INITIAL_DUE,data.getLong("initial"));
+                if (owner.equals(plannerUid)) b.putString(STATE_EDITING_ID,data.optString("edit",null));
+                ArrayList<String> photos = new ArrayList<>();
+                JSONArray saved = data.getJSONArray("photos");
+                for (int i=0;i<saved.length();i++) photos.add(saved.getString(i));
+                b.putStringArrayList(STATE_PHOTOS,photos);
+                restoreTransientState(b);
+                showPage(FORM);
+            } catch (JSONException invalid) { Toast.makeText(this,"초안을 읽지 못했어요.",Toast.LENGTH_LONG).show(); }
+        };
+        if (hasDraftChanges() || (!owner.equals(plannerUid) && prefs.contains(PersonalCalendar.DRAFT+plannerUid))) showDiscardDraftDialog(restore); else restore.run();
+    }
+
+    private void showImport() {
+        if (plannerUid.isEmpty() || !checkAccount()) return;
+        PersonalCalendar.Read data = PersonalCalendar.read(prefs,"");
+        List<JSONObject> choices = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (JSONObject task : data.valid) {
+            if (findAssignmentById(task.optString("id")) != null) continue;
+            choices.add(task);
+            names.add(task.optString("title") + " · " + task.optString("subject") + " · "
+                + shortDateFormat.format(task.optLong("dueMillis")));
+        }
+        boolean[] selected = new boolean[choices.size()];
+        AlertDialog.Builder prompt = new AlertDialog.Builder(this).setTitle("로그인 전 일정 · 내 과제만 선택")
+            .setNegativeButton("닫기",null);
+        if (choices.isEmpty()) prompt.setMessage("새로 가져올 과제가 없어요.");
+        else prompt.setMultiChoiceItems(names.toArray(new String[0]),selected,(d,i,checked)->selected[i]=checked)
+            .setPositiveButton("선택한 과제 복사",(d,w) -> {
+                List<Assignment> next = new ArrayList<>(assignments);
+                try {
+                    for (int i=0;i<choices.size();i++) if (selected[i] && findAssignmentById(choices.get(i).getString("id")) == null)
+                        next.add(Assignment.fromJson(choices.get(i)));
+                } catch (JSONException invalid) { return; }
+                int count = next.size() - assignments.size();
+                if (count == 0) return;
+                persist(next,()-> {
+                    scope = ALL; filter = WEEK;
+                    refreshUi();
+                    Toast.makeText(this,count+"개를 복사했어요. 로그인 전 원본은 그대로예요.",Toast.LENGTH_LONG).show();
+                });
+            });
+        if (prefs.contains(PersonalCalendar.DRAFT)) prompt.setNeutralButton("초안 가져오기",(d,w)->restoreDraft(""));
+        importDialog = prompt.show();
+        importDialog.setOnDismissListener(d -> importDialog = null);
+    }
+
+    private void savedNotice(Assignment item) {
+        String info = ReminderScheduler.status(this,item.toJson());
+        String message = "과제를 저장했어요. " + info;
+        Calendar morning = startOfToday();
+        morning.add(Calendar.DATE,1);
+        morning.set(Calendar.HOUR_OF_DAY,7);
+        if (!isFinishing() && hasWindowFocus() && info.endsWith("시간이 지났어요.") &&
+                startOfDay(morning.getTimeInMillis()).getTimeInMillis() <= item.dueMillis) {
+            new AlertDialog.Builder(this).setMessage(message)
+                .setNegativeButton("그대로 두기",null)
+                .setPositiveButton("내일 오전 7시에 알림 받기",(d,w) -> {
+                    if (findAssignmentById(item.id) != item || item.complete) return;
+                    Assignment copy = item.copy();
+                    copy.extraReminder = morning.getTimeInMillis();
+                    List<Assignment> next = new ArrayList<>(assignments);
+                    next.set(next.indexOf(item),copy);
+                    persist(next,()-> {
+                        refreshUi();
+                        Toast.makeText(this,ReminderScheduler.status(this,copy.toJson()),Toast.LENGTH_LONG).show();
+                    });
+                }).show();
+        } else Toast.makeText(this,message,Toast.LENGTH_LONG).show();
     }
 
     private String dDayText(long dueMillis) {
@@ -2639,7 +3039,8 @@ public class MainActivity extends Activity {
     }
 
     private static class Assignment {
-        String id;
+        String id, groupId;
+        long extraReminder;
         String title = "";
         String subject = "";
         String detail = "";
@@ -2647,6 +3048,14 @@ public class MainActivity extends Activity {
         long dueMillis;
         boolean complete;
         final List<String> photos = new ArrayList<>();
+
+        Assignment copy() {
+            Assignment result = new Assignment();
+            result.id=id; result.title=title; result.subject=subject; result.detail=detail; result.period=period;
+            result.dueMillis=dueMillis; result.complete=complete; result.extraReminder=extraReminder;
+            result.photos.addAll(photos);
+            return result;
+        }
 
         JSONObject toJson() {
             JSONObject object = new JSONObject();
@@ -2658,6 +3067,7 @@ public class MainActivity extends Activity {
                 object.put("period", period);
                 object.put("dueMillis", dueMillis);
                 object.put("complete", complete);
+                if (extraReminder > 0) object.put("extraReminder",extraReminder);
                 object.put("visibility", "private");
                 object.put("cloudId", "");
                 object.put("ownerUid", "");
@@ -2680,6 +3090,7 @@ public class MainActivity extends Activity {
             assignment.period = object.optString("period", "1교시");
             assignment.dueMillis = object.optLong("dueMillis", System.currentTimeMillis());
             assignment.complete = object.optBoolean("complete", false);
+            assignment.extraReminder = object.optLong("extraReminder",0);
             JSONArray photoArray = object.optJSONArray("photos");
             if (photoArray != null) {
                 for (int i = 0; i < photoArray.length(); i++) {

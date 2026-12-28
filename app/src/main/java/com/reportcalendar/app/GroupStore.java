@@ -167,13 +167,48 @@ final class GroupStore {
         });
     }
     static Task<Void> saveAssignment(String groupId, String taskId, Map<String, Object> values, String user) {
+        return writeTask(groupId, taskId, values, user, true, null);
+    }
+    static String version(DocumentSnapshot document) {
+        com.google.firebase.Timestamp t = document.getTimestamp("updatedAt");
+        return t == null ? "" : t.getSeconds() + ":" + t.getNanoseconds();
+    }
+    static final class Conflict extends RuntimeException {
+        Conflict(String message) { super(message); }
+    }
+    static Task<Void> writeTask(String groupId, String taskId, Map<String,Object> values, String user,
+                                boolean creating, String expected) {
         Map<String, Object> data = new HashMap<>(values);
         data.put("groupId", groupId); data.put("visibility", "group"); data.put("updatedAt", FieldValue.serverTimestamp());
         return db.runTransaction(tx -> {
             identity(user);
             DocumentSnapshot g = tx.get(group(groupId));
             if (!g.exists() || !owner(g, user)) throw new IllegalStateException("그룹장만 일정을 등록·수정할 수 있어요.");
-            tx.set(group(groupId).collection("assignments").document(taskId), data);
+            DocumentReference ref = group(groupId).collection("assignments").document(taskId);
+            DocumentSnapshot current = tx.get(ref);
+            if (creating) {
+                if (current.exists()) throw new Conflict("이미 등록된 일정이에요. 목록에서 확인해 주세요.");
+                tx.set(ref, data);
+            } else {
+                requireVersion(current, expected);
+                tx.update(ref, data);
+            }
+            return null;
+        });
+    }
+    private static void requireVersion(DocumentSnapshot current, String expected) {
+        if (!current.exists()) throw new Conflict("다른 기기에서 삭제한 일정이에요. 변경 내용을 저장하지 않았어요.");
+        if (expected == null || expected.isEmpty() || !expected.equals(version(current)))
+            throw new Conflict("다른 기기에서 변경한 일정이에요. 최신 내용과 비교해 주세요.");
+    }
+    static Task<Void> closeTask(String groupId, String taskId, boolean done, String user, String expected) {
+        return db.runTransaction(tx -> {
+            identity(user);
+            DocumentSnapshot g = tx.get(group(groupId));
+            if (!g.exists() || !owner(g, user)) throw new IllegalStateException("관리자만 변경할 수 있어요.");
+            DocumentReference ref = group(groupId).collection("assignments").document(taskId);
+            requireVersion(tx.get(ref), expected);
+            tx.update(ref, "complete", done, "updatedAt", FieldValue.serverTimestamp());
             return null;
         });
     }
