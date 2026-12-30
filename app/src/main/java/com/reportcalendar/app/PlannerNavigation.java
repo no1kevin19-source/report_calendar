@@ -228,7 +228,7 @@ final class PlannerNavigation {
     private static final String SUPPORT_EMAIL = "assssupport@gmail.com";
 
     static Intent feedbackIntent() {
-        String subject = "수행평가 캘린더 피드백";
+        String subject = "수행평가 매니저 피드백";
         String body = "어떤 화면에서 문제가 생겼나요?\n\n어떤 문제가 발생했나요?\n\n";
         // Only user-entered information is sent. Never include account or assignment data.
         return new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + SUPPORT_EMAIL
