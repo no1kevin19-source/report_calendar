@@ -225,11 +225,18 @@ public class AssignmentStorageTest {
             });
             InstrumentationRegistry.getInstrumentation().waitForIdleSync();
             screen.onActivity(a -> {
-                GridLayout grid=(GridLayout)field(a,"calendarGrid");
+                LinearLayout grid=(LinearLayout)field(a,"calendarGrid");
                 assertEquals(320,Math.round(a.getWindow().getDecorView().getWidth()/a.getResources().getDisplayMetrics().density));
                 boolean seen=false;
-                for(int i=7;i<grid.getChildCount();i++){
-                    LinearLayout cell=(LinearLayout)grid.getChildAt(i);
+                for(int week=1;week<grid.getChildCount();week++){
+                    LinearLayout days=(LinearLayout)grid.getChildAt(week);
+                    assertEquals(7,days.getChildCount());
+                    for(int i=0;i<7;i++){
+                    LinearLayout cell=(LinearLayout)days.getChildAt(i);
+                    assertTrue(Math.abs(cell.getWidth()-days.getWidth()/7)<=1);
+                    assertEquals(days.getHeight(),cell.getHeight());
+                    assertTrue(cell.getHeight()>=Math.round(60*a.getResources().getDisplayMetrics().density));
+                    assertEquals(cell.getChildAt(0).getWidth(),cell.getChildAt(0).getHeight());
                     assertTrue(cell.getRight()<=grid.getWidth());
                     if(cell.getChildCount()>1 && cell.getChildAt(1) instanceof TextView){
                         TextView name=(TextView)cell.getChildAt(1);
@@ -240,6 +247,7 @@ public class AssignmentStorageTest {
                             assertTrue(name.getLayout().getHeight()<=name.getHeight());
                         }
                     }
+                }
                 }
                 assertTrue(seen);
                 capture(a,"calendar-320");
@@ -444,6 +452,15 @@ public class AssignmentStorageTest {
             });
         }
     }
+    @Test public void feedbackOpensEmailWithoutPersonalData() {
+        android.content.Intent mail = MainActivity.feedbackIntent();
+        assertEquals(android.content.Intent.ACTION_SENDTO, mail.getAction());
+        assertTrue(mail.getDataString().startsWith("mailto:assssupport@gmail.com?"));
+        assertArrayEquals(new String[]{"assssupport@gmail.com"},mail.getStringArrayExtra(android.content.Intent.EXTRA_EMAIL));
+        assertFalse(mail.hasExtra(android.content.Intent.EXTRA_STREAM));
+        assertNull(mail.getClipData());
+    }
+
     @Test public void personalRegistrationHasNoSharingControls() {
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
             screen.onActivity(a -> {
@@ -453,6 +470,7 @@ public class AssignmentStorageTest {
                 form.findViewsWithText(matches,"공개 범위",android.view.View.FIND_VIEWS_WITH_TEXT);
                 assertTrue(matches.isEmpty());
                 form.findViewsWithText(matches,"비공개로 전환",android.view.View.FIND_VIEWS_WITH_TEXT);
+                form.findViewsWithText(matches,"공개",android.view.View.FIND_VIEWS_WITH_TEXT);
                 assertTrue(matches.isEmpty());
                 assertTrue(((EditText)field(a,"detailInput")).isShown());
             });
@@ -548,7 +566,7 @@ public class AssignmentStorageTest {
             screen.onActivity(a -> {
                 tab(a,2).performClick(); fill(a);
                 EditText title = (EditText)field(a,"titleInput");
-                title.setText("통합과학 실험 준비물과 발표 보고서 제출 기한에 관한 아주 긴 제목");
+                title.setText("통합과학 실험 준비물과 발표 보고서 제출 날짜에 관한 아주 긴 제목");
                 title.requestFocus();
                 title.post(() -> a.getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(title,0));
             });

@@ -27,7 +27,7 @@ final class AccountDeletionFlow {
     void delete(boolean priorAmbiguousDelete) {
         // Never downgrade an earlier dispatched delete to a rollback-safe phase.
         if (!record(priorAmbiguousDelete ? Stage.AUTH_DELETE : Stage.CLEANUP)) return;
-        listener.progress("cleanup", "이전 공개 과제와 그룹을 정리하고 있어요.");
+        listener.progress("cleanup", "계정과 그룹 정보를 정리하고 있어요.");
         backend.cleanup(result -> {
             if (result != Result.OK) {
                 listener.finished(false, "정리가 끝나지 않아 계정 삭제를 멈췄어요. 일부 데이터는 이미 삭제됐을 수 있어요. 연결 후 ‘계정 삭제’에서 다시 본인 확인을 해 주세요.");

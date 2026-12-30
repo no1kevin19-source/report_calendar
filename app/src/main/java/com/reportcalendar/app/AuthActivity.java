@@ -27,7 +27,9 @@ import java.util.ArrayList;
 public class AuthActivity extends Activity {
     protected boolean isMyPage() { return false; }
     private AuthController flow;
-    private LinearLayout content;
+    private LinearLayout content, accountSection;
+    private PlannerNavigation navigation;
+    private ScrollView accountScroll;
     private EditText email, password, confirm;
     private TextView status;
     private boolean registering, resumed, navigating;
@@ -49,6 +51,13 @@ public class AuthActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         flow = AuthController.get(this);
+        if (isMyPage()) {
+            navigation = new PlannerNavigation(this, this::navigate);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::accountBack);
+            }
+        }
         openingGuest = saved != null ? saved.getBoolean("openingGuest") :
             getIntent().getBooleanExtra("startGuest", false) ||
             (flow.state.busy && "guest".equals(flow.state.kind));
@@ -118,6 +127,7 @@ public class AuthActivity extends Activity {
         }
         if (!flow.state.busy && renderedResult != flow.state.id) {
             renderedResult = flow.state.id;
+            if ("profile-edit".equals(flow.state.kind) && flow.state.profileSaved) profileEditing = false;
             if (isMyPage() || renderedGuest != (user != null && user.isAnonymous())) render();
             else if (!renderedGuest && "register".equals(flow.state.kind) && flow.state.accountCreated) {
                 registering = false; render();
@@ -129,6 +139,46 @@ public class AuthActivity extends Activity {
         status.setText(flow.state.message + notice);
         status.setVisibility(status.getText().length() == 0 ? View.GONE : View.VISIBLE);
     }
+    @Override public void onBackPressed() {
+        if (isMyPage()) accountBack(); else super.onBackPressed();
+    }
+
+    private void accountBack() {
+        if (profileEditing) confirmDiscard(this::closeEditor);
+        else finish();
+    }
+
+    private void closeEditor() {
+        profileEditing = false;
+        render();
+        syncUi();
+    }
+
+    private void navigate(int target) {
+        if (target == PlannerNavigation.ACCOUNT) {
+            if (profileEditing) accountBack();
+            else if (accountScroll != null) accountScroll.smoothScrollTo(0,0);
+            return;
+        }
+        confirmDiscard(() -> PlannerNavigation.openScreen(this,target));
+    }
+
+    private void confirmDiscard(Runnable next) {
+        if (!profileEditing) { next.run(); return; }
+        if (flow.state.busy) return;
+        rememberProfileDraft();
+        FirebaseUser user = flow.auth.getCurrentUser();
+        if (user == null || !profileUid.equals(user.getUid())) return;
+        String savedName = user.getDisplayName() == null ? "" : user.getDisplayName();
+        if (savedName.equals(profileNameDraft) && ProfilePhotos.get(this,profileUid).equals(profilePhotoDraft)) {
+            next.run();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("프로필 변경을 취소할까요?")
+            .setMessage("저장하지 않은 이름과 사진은 사라져요.")
+            .setPositiveButton("나가기", (d,w) -> next.run()).setNegativeButton("계속 편집",null).show();
+    }
+
     private void render() {
         rememberProfileDraft();
         controls.clear();
@@ -136,8 +186,10 @@ public class AuthActivity extends Activity {
         profileName = null;
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.WHITE);
-        getWindow().setStatusBarColor(Color.WHITE);
+        scroll.setVerticalScrollBarEnabled(!isMyPage());
+        int surface = isMyPage() ? getColor(R.color.app_background) : Color.WHITE;
+        scroll.setBackgroundColor(surface);
+        getWindow().setStatusBarColor(surface);
         getWindow().setNavigationBarColor(Color.WHITE);
         int systemFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         if (android.os.Build.VERSION.SDK_INT >= 26) systemFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
@@ -147,86 +199,81 @@ public class AuthActivity extends Activity {
         canvas.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(24), dp(12), dp(24), dp(32));
+        int inset = dp(isMyPage() ? 16 : 24);
+        content.setPadding(inset, dp(12), inset, dp(28));
         int width = Math.min(getResources().getDisplayMetrics().widthPixels, dp(560));
         canvas.addView(content, new LinearLayout.LayoutParams(width, -2));
         scroll.addView(canvas);
-        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
-            ViewGroup.LayoutParams layout = content.getLayoutParams();
-            layout.width = Math.min(dp(560), getResources().getDisplayMetrics().widthPixels
-                - insets.getSystemWindowInsetLeft() - insets.getSystemWindowInsetRight());
-            content.setLayoutParams(layout);
-            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
-            return insets;
-        });
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        ImageButton back = new ImageButton(this);
-        back.setImageResource(R.drawable.ic_chevron_left);
-        back.setBackground(shape(Color.WHITE, 24, 0));
-        back.setContentDescription("캘린더로 돌아가기");
-        back.setOnClickListener(v -> finish());
-        toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        TextView appTitle = new TextView(this);
-        appTitle.setText(R.string.app_name); appTitle.setTextSize(14);
-        appTitle.setTextColor(getColor(R.color.account_muted));
-        toolbar.addView(appTitle);
-        content.addView(toolbar);
+        if (!isMyPage()) {
+            scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+                ViewGroup.LayoutParams layout = content.getLayoutParams();
+                layout.width = Math.min(dp(560), getResources().getDisplayMetrics().widthPixels
+                    - insets.getSystemWindowInsetLeft() - insets.getSystemWindowInsetRight());
+                content.setLayoutParams(layout);
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                return insets;
+            });
+            LinearLayout toolbar = new LinearLayout(this);
+            toolbar.setGravity(Gravity.CENTER_VERTICAL);
+            ImageButton back = new ImageButton(this);
+            back.setImageResource(R.drawable.ic_chevron_left);
+            back.setBackground(shape(Color.WHITE, 24, 0));
+            back.setContentDescription("캘린더로 돌아가기");
+            back.setOnClickListener(v -> finish());
+            toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            TextView appTitle = new TextView(this);
+            appTitle.setText(R.string.app_name); appTitle.setTextSize(14);
+            appTitle.setTextColor(getColor(R.color.account_muted));
+            toolbar.addView(appTitle);
+            content.addView(toolbar);
+        }
         FirebaseUser user = flow.auth.getCurrentUser();
         renderedGuest = user != null && user.isAnonymous();
         guestUid = renderedGuest ? user.getUid() : null;
         if (isMyPage() && user != null && !user.isAnonymous()) {
             if (!user.getUid().equals(profileUid)) { profileEditing = false; profileUid = user.getUid(); }
-            heading("마이페이지", "프로필과 로그인 정보를 관리하세요.");
-            LinearLayout hero = new LinearLayout(this);
-            hero.setOrientation(LinearLayout.VERTICAL); hero.setGravity(Gravity.CENTER_HORIZONTAL);
-            hero.setPadding(dp(16), dp(16), dp(16), dp(16));
-            hero.setBackground(shape(getColor(R.color.account_soft), 24, 0));
-            ImageView avatar = avatarView();
-            ProfilePhotos.show(this, avatar, ProfilePhotos.get(this, user.getUid()));
-            hero.addView(avatar, new LinearLayout.LayoutParams(dp(72), dp(72)));
-            TextView name = new TextView(this);
-            name.setText(user.getDisplayName() == null || user.getDisplayName().trim().isEmpty() ? "이름을 설정해 주세요" : user.getDisplayName());
-            name.setTextSize(22); name.setTypeface(null, Typeface.BOLD); name.setGravity(Gravity.CENTER);
-            name.setTextColor(getColor(R.color.text_primary)); name.setPadding(0,dp(14),0,dp(6)); hero.addView(name);
-            TextView address = new TextView(this); address.setText(user.getEmail()); address.setTextSize(14);
-            address.setTextColor(getColor(R.color.account_muted)); address.setGravity(Gravity.CENTER); hero.addView(address);
-            TextView badge = new TextView(this);
-            badge.setText(user.isEmailVerified() ? "이메일 인증 완료" : "이메일 인증 대기");
-            badge.setTextColor(getColor(R.color.account_accent)); badge.setTextSize(13);
-            badge.setPadding(dp(12),dp(8),dp(12),dp(8)); badge.setBackground(shape(Color.WHITE,20,0));
-            LinearLayout.LayoutParams badgeParams=new LinearLayout.LayoutParams(-2,-2); badgeParams.topMargin=dp(14);
-            hero.addView(badge,badgeParams); content.addView(hero);
-            button(profileEditing ? "프로필 편집 닫기" : "프로필 편집", false, () -> {
-                if (!profileEditing) {
-                    profileNameDraft = user.getDisplayName() == null ? "" : user.getDisplayName();
-                    profilePhotoDraft = ProfilePhotos.get(this, user.getUid()); profileEditing = true;
-                } else profileEditing = false;
-                render(); syncUi();
-            });
+            accountScroll = scroll;
+            navigation.display(scroll,PlannerNavigation.ACCOUNT);
+            LinearLayout title = new LinearLayout(this);
+            title.setGravity(Gravity.CENTER_VERTICAL);
+            title.setPadding(0,0,0,dp(12));
+            ImageButton back = new ImageButton(this);
+            back.setImageResource(R.drawable.ic_chevron_left);
+            back.setColorFilter(getColor(R.color.text_primary));
+            back.setBackground(shape(Color.WHITE,24,0));
+            back.setContentDescription("뒤로");
+            back.setOnClickListener(v -> accountBack());
+            PlannerUi.feedback(back);
+            title.addView(back,dp(48),dp(48));
+            TextView heading = new TextView(this);
+            heading.setText(profileEditing ? "프로필 편집" : "마이페이지");
+            heading.setPadding(dp(12),0,0,0);
+            heading.setTextSize(22);
+            heading.setTextColor(getColor(R.color.text_primary));
+            heading.setTypeface(Typeface.DEFAULT_BOLD);
+            title.addView(heading,new LinearLayout.LayoutParams(0,-2,1));
+            content.addView(title);
             if (profileEditing) {
+                status = notice();
                 buildProfileEditor(user);
-                profileName.post(() -> {
-                    if (profileEditing && profileName != null && profileName.isAttachedToWindow())
-                        scroll.smoothScrollTo(0, Math.max(0, profileName.getTop()-dp(158)));
-                });
+                return;
             }
+            profileCard(user);
             status = notice();
-            if (profileEditing) { setContentView(scroll); return; }
-            label("계정 보안", 14).setTextColor(getColor(R.color.account_accent));
+            accountGroup("계정 보안");
             if (!user.isEmailVerified()) {
                 menuRow("인증 메일 다시 보내기", "메일함에서 인증 링크를 확인해 주세요", R.drawable.ic_notifications, flow::sendVerification, false);
             }
             menuRow("인증 완료 확인", user.isEmailVerified() ? "이메일 인증 상태 다시 확인" : "메일에서 인증한 뒤 눌러 주세요", R.drawable.ic_person, flow::checkVerification, false);
             if (hasProvider(user, "password")) menuRow("비밀번호 재설정", "이메일로 재설정 링크 받기", R.drawable.ic_assignment, () -> flow.resetPassword(user.getEmail()), false);
             else label("Google 계정의 비밀번호는 Google 계정 설정에서 변경할 수 있어요.", 14);
-            label("계정 관리", 14).setTextColor(getColor(R.color.account_accent));
-            menuRow("로그아웃", "로그아웃하면 개인 일정이 숨겨져요", R.drawable.ic_chevron_right, () -> {
+            accountGroup("계정 관리");
+            menuRow("로그아웃", "다시 로그인하면 내 일정을 볼 수 있어요", R.drawable.ic_sign_out, () -> {
                 dialog = new AlertDialog.Builder(this).setMessage("로그아웃할까요? 이 휴대폰에서 같은 계정으로 다시 로그인하면 개인 일정을 볼 수 있어요. 그룹 일정은 삭제되지 않아요.")
                     .setNegativeButton("취소", null).setPositiveButton("로그아웃", (d, w) -> flow.signOut()).show();
             }, false);
-            menuRow("계정 삭제", "본인 확인 후 계정 삭제", R.drawable.ic_close, () -> confirmAccountDeletion(user), true);
+            menuRow("계정 삭제", "본인 확인 후 계정을 삭제해요", R.drawable.ic_delete_account, () -> confirmAccountDeletion(user), true);
             if (!flow.pendingDeletionUid().isEmpty()) button("계정 삭제 상태 확인", false, flow::reconcileDeletion);
         } else {
             if (renderedGuest && !registering && !existingLogin) {
@@ -284,7 +331,77 @@ public class AuthActivity extends Activity {
             });
             if (!flow.pendingDeletionUid().isEmpty()) button("계정 삭제 상태 확인", false, flow::reconcileDeletion);
         }
-        setContentView(scroll);
+        if (!isMyPage()) setContentView(scroll);
+    }
+
+    private void profileCard(FirebaseUser user) {
+        LinearLayout hero = new LinearLayout(this);
+        hero.setPadding(dp(18),dp(18),dp(18),dp(18));
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(shape(getColor(R.color.planner_subtle),24,0));
+        LinearLayout identity = new LinearLayout(this);
+        identity.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView avatar = avatarView();
+        ProfilePhotos.show(this,avatar,ProfilePhotos.get(this,user.getUid()));
+        identity.addView(avatar,dp(60),dp(60));
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(dp(14),0,0,0);
+        TextView name = new TextView(this);
+        String displayName = user.getDisplayName();
+        name.setText(displayName == null || displayName.trim().isEmpty() ? "이름 미설정" : displayName);
+        name.setTextColor(getColor(R.color.text_primary));
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setTextSize(19);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(name);
+        TextView badge = new TextView(this);
+        badge.setText(user.isEmailVerified() ? "이메일 인증 완료" : "이메일 인증 대기");
+        badge.setTextSize(12);
+        badge.setTextColor(getColor(user.isEmailVerified() ? R.color.planner_done : R.color.planner_accent));
+        badge.setPadding(dp(10),dp(5),dp(10),dp(5));
+        badge.setBackground(shape(Color.WHITE,16,0));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2,-2);
+        params.topMargin=dp(6);
+        info.addView(badge,params);
+        identity.addView(info,new LinearLayout.LayoutParams(0,-2,1));
+        hero.addView(identity);
+        TextView address = new TextView(this);
+        address.setText(user.getEmail());
+        address.setTextColor(getColor(R.color.text_primary));
+        address.setTextSize(14);
+        address.setPadding(0,dp(12),0,dp(14));
+        hero.addView(address);
+        Button edit = new Button(this);
+        edit.setText("프로필 편집");
+        edit.setMinHeight(dp(48));
+        edit.setTextSize(15);
+        edit.setTextColor(getColor(R.color.planner_accent));
+        edit.setTypeface(Typeface.DEFAULT_BOLD);
+        edit.setStateListAnimator(null);
+        edit.setBackground(shape(Color.WHITE,16,0));
+        PlannerUi.feedback(edit);
+        edit.setOnClickListener(v -> {
+            profileNameDraft = displayName == null ? "" : displayName;
+            profilePhotoDraft = ProfilePhotos.get(this, user.getUid());
+            profileEditing = true;
+            render(); syncUi();
+        });
+        controls.add(edit);
+        hero.addView(edit);
+        content.addView(hero);
+    }
+
+    private void accountGroup(String title) {
+        TextView section = label(title,16);
+        section.setTypeface(Typeface.DEFAULT_BOLD);
+        section.setPadding(dp(2),dp(20),0,dp(10));
+        accountSection = new LinearLayout(this);
+        accountSection.setOrientation(LinearLayout.VERTICAL);
+        accountSection.setPadding(dp(12),dp(4),dp(12),dp(4));
+        accountSection.setBackground(shape(Color.WHITE,22,0));
+        content.addView(accountSection);
     }
 
     private void rememberProfileDraft() {
@@ -320,7 +437,6 @@ public class AuthActivity extends Activity {
         controls.add(link);
     }
     private void buildProfileEditor(FirebaseUser user) {
-        label("프로필 설정",20).setTypeface(null,Typeface.BOLD);
         profilePreview = avatarView();
         ProfilePhotos.show(this,profilePreview,profilePhotoDraft);
         LinearLayout.LayoutParams photoParams=new LinearLayout.LayoutParams(dp(80),dp(80)); photoParams.gravity=Gravity.CENTER_HORIZONTAL;
@@ -341,7 +457,7 @@ public class AuthActivity extends Activity {
             if (profileNameDraft.trim().isEmpty()) {profileName.setError("이름을 입력해 주세요"); return;}
             flow.updateProfile(profileNameDraft,profilePhotoDraft,profileUid);
         });
-        button("편집 취소",false,() -> {profileEditing=false; render(); syncUi();});
+        button("편집 취소",false,this::closeEditor);
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
@@ -435,7 +551,7 @@ public class AuthActivity extends Activity {
         StringBuilder warning = new StringBuilder("내가 그룹장인 그룹 ").append(owned.size())
             .append("개와 그 안의 일정이 모든 멤버에게서 사라져요. 되돌릴 수 없어요.");
         for (String name : owned.values()) warning.append("\n• ").append(name);
-        warning.append("\n\n다른 그룹에서는 탈퇴하고 이전 공개 과제, 프로필, 계정을 삭제해요. 이 계정의 개인 일정은 휴대폰에 남지만 다시 열 수 없어요. 도중에 중단해도 이미 삭제된 데이터는 복구할 수 없어요.");
+        warning.append("\n\n다른 그룹에서는 탈퇴하고 프로필과 계정을 삭제해요. 이 계정의 개인 일정은 휴대폰에 남지만 다시 열 수 없어요. 도중에 중단해도 이미 삭제된 데이터는 복구할 수 없어요.");
         dialog = new AlertDialog.Builder(this).setTitle("계정을 삭제할까요?")
             .setMessage(warning.toString())
             .setNegativeButton("취소", null).setPositiveButton("본인 인증 후 삭제", (d, w) -> {
@@ -548,14 +664,17 @@ public class AuthActivity extends Activity {
             android.content.res.ColorStateList.valueOf(getColor(R.color.account_soft)), shape(Color.WHITE, 12, 0), null));
         ImageView symbol = new ImageView(this); symbol.setImageResource(icon);
         symbol.setColorFilter(getColor(danger ? R.color.danger : R.color.account_accent));
-        row.addView(symbol, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        symbol.setBackground(shape(getColor(danger ? R.color.danger_soft : R.color.lavender_soft),14,0));
+        symbol.setPadding(dp(8),dp(8),dp(8),dp(8));
+        row.addView(symbol, new LinearLayout.LayoutParams(dp(36), dp(36)));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         TextView name = new TextView(this); name.setText(title); name.setTextSize(16);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setTextColor(getColor(danger ? R.color.danger : R.color.text_primary));
         TextView description = new TextView(this); description.setText(subtitle); description.setTextSize(13);
         description.setTextColor(getColor(R.color.account_muted)); description.setPadding(0,dp(4),0,0);
         words.addView(name); words.addView(description);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1); params.leftMargin = dp(16);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1); params.leftMargin = dp(12);
         row.addView(words, params);
         ImageView arrow = new ImageView(this); arrow.setImageResource(R.drawable.ic_chevron_right);
         row.addView(arrow, new LinearLayout.LayoutParams(dp(20),dp(20)));
@@ -563,9 +682,16 @@ public class AuthActivity extends Activity {
         symbol.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         words.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        row.setOnClickListener(v -> action.run()); controls.add(row); content.addView(row);
-        View divider = new View(this); divider.setBackgroundColor(getColor(R.color.outline));
-        content.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
+        row.setOnClickListener(v -> action.run());
+        controls.add(row);
+        if (accountSection.getChildCount() > 0) {
+            View divider = new View(this);
+            divider.setBackgroundColor(getColor(R.color.outline));
+            LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1,dp(1));
+            space.leftMargin = dp(52);
+            accountSection.addView(divider,space);
+        }
+        accountSection.addView(row);
     }
     private TextView label(String text, int size) {
         TextView view = new TextView(this);

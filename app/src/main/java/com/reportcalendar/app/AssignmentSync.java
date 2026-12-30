@@ -2,8 +2,6 @@ package com.reportcalendar.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.os.Handler;
-import android.os.Looper;
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.FirebaseUser;
 import com.google.firebase.firestore.*;
@@ -19,17 +17,14 @@ final class AssignmentSync {
     }
     private final Context context;
     private final SharedPreferences prefs;
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Set<Runnable> observers = new HashSet<>();
     private final Set<String> running = new HashSet<>();
-    private String message = "";
     private AssignmentSync(Context context) {
         this.context = context;
         prefs = context.getSharedPreferences("report_calendar_native", Context.MODE_PRIVATE);
     }
     private JSONObject pending() {
         try { return new JSONObject(prefs.getString("assignment_public_outbox", "{}")); }
-        catch (JSONException e) { throw new IllegalStateException("공개 과제 삭제 상태를 읽을 수 없습니다", e); }
+        catch (JSONException e) { throw new IllegalStateException("이전 버전의 정리 기록을 읽을 수 없습니다", e); }
     }
     // Check the data, not a one-time flag: restoring an older backup must also be safe.
     synchronized boolean migrate() {
@@ -74,29 +69,14 @@ final class AssignmentSync {
             JSONObject item = queue.optJSONObject(keys.next());
             if (item != null && uid.equals(item.optString("ownerUid"))) keys.remove();
         }
-        boolean ok = prefs.edit().putString("assignment_public_outbox", queue.toString()).commit();
-        notifyUi();
-        return ok;
+        return prefs.edit().putString("assignment_public_outbox", queue.toString()).commit();
     }
-    synchronized boolean hasPendingChanges() { return pending().length() > 0; }
-    synchronized String status() {
-        int count = pending().length();
-        if (count == 0) return "삭제할 공개 과제가 없어요.";
-        return "이전 공개 과제 삭제 " + count + "개가 아직 끝나지 않았어요. " + (message.isEmpty()
-            ? "등록한 계정으로 로그인해 주세요." : message);
-    }
-    synchronized void observe(Runnable callback) { observers.add(callback); callback.run(); }
-    synchronized void unobserve(Runnable callback) { observers.remove(callback); }
-    private void notifyUi() {
-        handler.post(() -> { for (Runnable observer : new ArrayList<>(observers)) observer.run(); });
-    }
+
+    // Compatibility only: clean up legacy documents. Never enqueue an upload.
     synchronized void retry() {
         if (!migrate()) return;
         FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
-        if (user == null || user.isAnonymous()) { message = "등록한 계정으로 로그인한 뒤 다시 시도해 주세요."; notifyUi(); return; }
-        if (user.getUid().equals(DeletionJournal.pendingUid(context))) {
-            message = "계정 삭제 과정에서 이전 공개 과제도 정리해요."; notifyUi(); return;
-        }
+        if (user == null || user.isAnonymous() || user.getUid().equals(DeletionJournal.pendingUid(context))) return;
         JSONObject queue = pending();
         Iterator<String> keys = queue.keys();
         while (keys.hasNext()) {
@@ -105,7 +85,6 @@ final class AssignmentSync {
             if (item == null || !user.getUid().equals(item.optString("ownerUid")) || running.contains(id)) continue;
             send(id, item);
         }
-        notifyUi();
     }
     private void send(String id, JSONObject item) {
         String uid = item.optString("ownerUid");
@@ -131,24 +110,11 @@ final class AssignmentSync {
                 boolean same = latest != null && revision.equals(latest.optString("revision"));
                 if (task.isSuccessful() && same) {
                     queue.remove(id);
-                    if (!prefs.edit().putString("assignment_public_outbox", queue.toString()).commit())
-                        message = "저장 상태를 확인하지 못했어요. 다시 시도해 주세요.";
-                    else message = "";
-                } else if (!task.isSuccessful()) {
-                    message = "공개 과제가 삭제됐는지 확인하지 못했어요. 인터넷 연결과 로그인 계정을 확인한 뒤 다시 시도해 주세요.";
+                    prefs.edit().putString("assignment_public_outbox", queue.toString()).apply();
                 }
-                notifyUi();
                 // A newer edit/delete waits for the old attempt to finish, never runs in parallel.
                 if (latest != null && !same) retry();
             }
         });
-        handler.postDelayed(() -> {
-            synchronized (AssignmentSync.this) {
-                if (running.contains(id)) {
-                    message = "조금 오래 걸리고 있어요. 아직 삭제가 끝났는지는 알 수 없어요.";
-                    notifyUi();
-                }
-            }
-        }, 20000);
     }
 }

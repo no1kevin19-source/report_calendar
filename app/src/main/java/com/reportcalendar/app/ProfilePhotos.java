@@ -13,6 +13,9 @@ final class ProfilePhotos {
         return context.getSharedPreferences("account_avatars", Context.MODE_PRIVATE).edit().putString(uid, uri).commit();
     }
     static void show(Context context, ImageView view, String value) {
-        PhotoThumbnails.load(view, Uri.parse(value), 512, R.drawable.ic_person);
+        int inset = Math.round(12 * context.getResources().getDisplayMetrics().density);
+        Runnable fitPlaceholder = () -> view.setPadding(inset,inset,inset,inset);
+        view.setPadding(0,0,0,0);
+        PhotoThumbnails.load(view, Uri.parse(value), 512, R.drawable.ic_person,fitPlaceholder);
     }
 }

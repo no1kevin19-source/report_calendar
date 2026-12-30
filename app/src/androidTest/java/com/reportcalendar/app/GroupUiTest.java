@@ -231,26 +231,69 @@ public class GroupUiTest {
         }
     }
 
-    @Test public void groupOnlyDeadlineAppearsOnHomeWithoutLocalCopy() throws Exception {
+    @Test public void plannerBarsStayVisibleAndReturnToExistingCalendar() throws Exception {
+        android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor = runner.addMonitor(GroupActivity.class.getName(),null,false);
+        try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
+            MainActivity[] original = new MainActivity[1];
+            screen.onActivity(a -> {
+                original[0] = a;
+                ((TextView[])field(a,"tabs"))[PlannerNavigation.GROUP].performClick();
+            });
+            GroupActivity groupPage = (GroupActivity)runner.waitForMonitorWithTimeout(monitor,12000);
+            assertNotNull(groupPage);
+            boolean[] loaded = {false};
+            for(int i=0; i<100 && !loaded[0]; i++) {
+                runner.runOnMainSync(() -> loaded[0] = find(groupPage.getWindow().getDecorView(),"그룹 열기")!=null);
+                Thread.sleep(100);
+            }
+            assertTrue(loaded[0]);
+            runner.waitForIdleSync();
+            PlannerNavigation bar = (PlannerNavigation)field(groupPage,"navigation");
+            runner.runOnMainSync(() -> {
+                assertTrue(bar.header.isShown());
+                assertTrue(bar.bottomBar.isShown());
+                assertTrue(bar.tabs[PlannerNavigation.GROUP].isSelected());
+                capture(groupPage,"qa-groups-list");
+                tap(groupPage,"그룹 열기");
+                assertTrue(bar.header.isShown());
+                assertTrue(bar.bottomBar.isShown());
+                bar.tabs[PlannerNavigation.MONTH].performClick();
+            });
+            boolean[] resumed = {false};
+            for (int i=0; i<120 && !resumed[0]; i++) {
+                runner.runOnMainSync(() -> resumed[0] = original[0].hasWindowFocus()
+                    && ((TextView[])field(original[0],"tabs"))[PlannerNavigation.MONTH].isSelected());
+                Thread.sleep(80);
+            }
+            assertTrue("Existing calendar did not resume",resumed[0]);
+            screen.onActivity(a -> {
+                assertSame(original[0],a);
+                assertTrue(((TextView[])field(a,"tabs"))[PlannerNavigation.MONTH].isSelected());
+            });
+        } finally { runner.removeMonitor(monitor); }
+    }
+
+    @Test public void groupDeadlineStaysInsideItsGroup() throws Exception {
         Calendar tomorrow = Calendar.getInstance(); tomorrow.add(Calendar.DATE,1);
         Map<String,Object> task = AssignmentPublication.fields("home",owner,"학급 발표","과학","미정","",tomorrow.getTimeInMillis(),false);
         Tasks.await(GroupStore.saveAssignment(group,"home",task,owner),15,TimeUnit.SECONDS);
         try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(MainActivity.class)) {
-            boolean[] found={false};
-            for (int i=0;i<150&&!found[0];i++) {
-                screen.onActivity(a -> found[0]="학급 발표".contentEquals(((TextView)field(a,"nearestText")).getText()));
-                Thread.sleep(70);
-            }
-            assertTrue(found[0]);
+            screen.recreate();
             screen.onActivity(a -> {
                 assertTrue(((List<?>)field(a,"assignments")).isEmpty());
-                ((TextView[])field(a,"scopes"))[1].performClick();
                 assertEquals("예정된 개인 과제가 없어요",((TextView)field(a,"nearestText")).getText().toString());
-                ((TextView[])field(a,"scopes"))[2].performClick();
-                assertEquals("학급 발표",((TextView)field(a,"nearestText")).getText().toString());
+                assertNull(find(a.getWindow().getDecorView(),"학급 발표"));
             });
         }
         assertFalse(ReminderScheduler.prefs(context).contains(PersonalCalendar.key(owner)));
+        try (ActivityScenario<GroupActivity> screen = ActivityScenario.launch(GroupActivity.class)) {
+            waitFor(screen,"그룹 열기");
+            screen.onActivity(a -> tap(a,"그룹 열기"));
+            waitFor(screen,"전체");
+            screen.onActivity(a -> tap(a,"전체"));
+            waitFor(screen,"학급 발표");
+        }
     }
 
     @Test public void groupRenamePreservesFocusedEditorAndSelection() throws Exception {
@@ -287,7 +330,7 @@ public class GroupUiTest {
             screen.onActivity(a->{View root=a.getWindow().getDecorView();assertEquals("그룹 과제 초안",input(root,"과제명").getText().toString());
                 try{java.lang.reflect.Field f=GroupActivity.class.getDeclaredField("periodInput");f.setAccessible(true);((Spinner)f.get(a)).setSelection(8);}catch(Exception e){throw new AssertionError(e);}
                 capture(a,"qa-group-form");tap(a,"그룹 일정 저장");});
-            waitFor(screen,"캘린더");
+            waitFor(screen,"멤버");
             waitFor(screen,"그룹 수행평가 등록");
             waitFor(screen,"그룹 과제 초안");
             InstrumentationRegistry.getInstrumentation().waitForIdleSync();
@@ -316,7 +359,7 @@ public class GroupUiTest {
                 Calendar day=Calendar.getInstance();
                 day.set(Calendar.DATE,15);
                 String date=new java.text.SimpleDateFormat("yyyy년 M월 d일",Locale.KOREAN).format(day.getTime());
-                assertNotNull(find(a.getWindow().getDecorView(),"마감일 · "+date));
+                assertNotNull(find(a.getWindow().getDecorView(),"날짜 · "+date));
             });
         }
     }
@@ -352,7 +395,7 @@ public class GroupUiTest {
                 input(a.getWindow().getDecorView(),"초대 코드").setText(code.toLowerCase(Locale.ROOT));
                 tap(a,"그룹 참여하기");
             });
-            waitFor(screen,"캘린더");
+            waitFor(screen,"설정");
             screen.onActivity(a -> assertNull(find(a.getWindow().getDecorView(),"그룹 수행평가 등록")));
             assertTrue(GroupStore.members(Tasks.await(GroupStore.group(group).get(Source.SERVER),10,TimeUnit.SECONDS)).contains(GroupStore.uid()));
         }
@@ -425,7 +468,7 @@ public class GroupUiTest {
             assertEquals(0,nm.getActiveNotifications().length);
             assertTrue(GroupProgress.set(context,member,group,"scheduled",false));
             GroupReminderJob.deliver(context,member,results,trigger);
-            assertNotice(nm,"그룹 마감 알림 1개");
+            assertNotice(nm,"그룹 수행평가 알림 1개");
             nm.cancelAll();
             GroupReminderJob.deliver(context,member,results,trigger+1000);
             assertEquals(0,nm.getActiveNotifications().length);
@@ -640,7 +683,7 @@ public class GroupUiTest {
                 View title = find(a.getWindow().getDecorView(),"학급 발표");
                 ((View)title.getParent().getParent().getParent()).performClick();
                 android.app.Dialog dialog = (android.app.Dialog) field(a,"taskDialog");
-                assertNull(find(dialog.getWindow().getDecorView(),"그룹 일정 마감"));
+                assertNull(find(dialog.getWindow().getDecorView(),"그룹 일정 종료"));
                 find(dialog.getWindow().getDecorView(),"내 제출 취소").performClick();
                 assertFalse(GroupProgress.done(context,uid,group,"guest-task"));
             });

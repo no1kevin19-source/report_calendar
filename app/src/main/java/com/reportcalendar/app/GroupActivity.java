@@ -29,6 +29,7 @@ public class GroupActivity extends Activity {
     private boolean complete, active, waiting;
     private String afterSuccess = "group", status = "";
     private LinearLayout body;
+    private PlannerNavigation navigation;
     private EditText nameInput, codeInput, titleInput, subjectInput, detailInput;
     private Spinner periodInput;
     private TextView formGroupNote;
@@ -51,6 +52,7 @@ public class GroupActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        navigation = new PlannerNavigation(this, this::navigate);
         uid = GroupStore.uid();
         if (state == null && uid.equals(getIntent().getStringExtra("noticeMember"))) {
             groupId = getIntent().getStringExtra("noticeGroup");
@@ -85,6 +87,15 @@ public class GroupActivity extends Activity {
         }
         render();
     }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getBooleanExtra("openJoin", false) && !uid.isEmpty()) {
+            stopWatching();
+            mode = "join";
+            render();
+        }
+    }
+
     @Override protected void onStart() {
         super.onStart(); active = true;
         GroupReminderJob.configure(this, false);
@@ -290,57 +301,64 @@ public class GroupActivity extends Activity {
         formSave = null;
         formGroupNote = null;
         boolean workspace = "group".equals(mode) || "members".equals(mode) || "settings".equals(mode);
-        LinearLayout screen = column();
-        screen.setFitsSystemWindows(true);
-        screen.setBackgroundColor(getColor(R.color.app_background));
+        boolean list = "list".equals(mode);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        body = column();
+        body.setPadding(dp(16), dp(10), dp(16), dp(24));
+        scroll.addView(body);
+        navigation.display(scroll, PlannerNavigation.GROUP);
+
         LinearLayout header = row();
-        header.setPadding(dp(4), dp(4), dp(12), dp(4));
-        ImageButton back = new ImageButton(this);
-        back.setImageResource(R.drawable.ic_chevron_left);
-        back.setColorFilter(getColor(R.color.text_primary));
-        back.setBackgroundColor(android.graphics.Color.TRANSPARENT);
-        back.setContentDescription("list".equals(mode) ? "캘린더로 돌아가기" : "뒤로");
-        back.setOnClickListener(v -> back());
-        header.addView(back, dp(48), dp(48));
+        header.setMinimumHeight(dp(48));
+        if (!list) {
+            ImageButton back = new ImageButton(this);
+            back.setImageResource(R.drawable.ic_chevron_left);
+            back.setColorFilter(getColor(R.color.text_primary));
+            back.setBackground(background(R.color.surface_primary, 24));
+            back.setContentDescription("뒤로");
+            PlannerUi.feedback(back);
+            back.setOnClickListener(v -> back());
+            header.addView(back, dp(48), dp(48));
+        }
         String heading = "내 그룹";
         if (workspace) heading = selected == null ? "그룹" : selected.getString("name");
         else if ("create".equals(mode)) heading = "그룹 만들기";
-        else if ("join".equals(mode)) heading = "그룹 참여";
+        else if ("join".equals(mode)) heading = "초대 코드로 참여";
         else if ("form".equals(mode)) heading = editing ? "그룹 수행평가 수정" : "그룹 수행평가 등록";
-        TextView headingView = label(heading, 19, true);
+        TextView headingView = label(heading, list ? 24 : 19, true);
+        headingView.setPadding(list ? 0 : dp(10),0,dp(4),0);
         headingView.setMaxLines(2);
         headingView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(headingView, weight());
         if (GroupStore.guest()) header.addView(badge("게스트"));
         else if (workspace && selected != null) header.addView(badge(admin() ? "관리자" : "멤버"));
-        screen.addView(header);
+        body.addView(header);
         if (workspace && selected != null) {
             LinearLayout tabs = row();
-            tabs.setPadding(dp(12), 0, dp(12), dp(4));
+            tabs.setBackground(background(R.color.surface_primary, 20));
+            tabs.setPadding(dp(4),dp(4),dp(4),dp(4));
             tab(tabs, "캘린더", "group");
             tab(tabs, "멤버", "members");
             tab(tabs, "설정", "settings");
-            screen.addView(tabs);
+            LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1,-2);
+            spacing.setMargins(0,dp(12),0,dp(12));
+            body.addView(tabs, spacing);
         }
-        ScrollView scroll = new ScrollView(this);
-        body = column();
-        body.setPadding(dp(14), dp(6), dp(14), dp(18));
-        scroll.addView(body);
-        screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(screen);
 
         if (uid.isEmpty()) {
             LinearLayout intro = card(body);
             ImageView art = new ImageView(this);
             art.setImageResource(R.drawable.ill_planner);
-            intro.setPadding(dp(18),dp(20),dp(18),dp(20));
-            intro.addView(art,dp(76),dp(76));
+            intro.setBackground(background(R.color.planner_subtle,24));
+            intro.setPadding(dp(20),dp(20),dp(20),dp(20));
+            intro.addView(art,dp(64),dp(64));
             text(intro, "함께 보는 수행평가", 21, true);
-            note(intro, "학급 초대 코드가 있나요? 닉네임만 정하면 함께 볼 수 있어요.");
+            note(intro, "초대 코드로 우리 반 일정에 참여하세요. 개인 과제는 그룹에 공유되지 않아요.");
             button(intro, "회원가입 없이 시작하기", true, () ->
                 startActivity(new Intent(this, AuthActivity.class).putExtra("startGuest", true)));
-            note(intro, "게스트는 로그아웃하거나 앱을 삭제하면 계정을 복구할 수 없어요.");
             button(intro, "회원 로그인", false, () -> startActivity(new Intent(this, AuthActivity.class)));
+            note(body, "게스트는 로그아웃하거나 앱을 삭제하면 계정을 복구할 수 없어요.");
             return;
         }
         if (op.user.equals(uid) && (waiting || (!op.success && handled == op.result && handled > 0)))
@@ -360,23 +378,7 @@ public class GroupActivity extends Activity {
             else note(body, "관리자만 일정을 등록할 수 있어요.");
         } else if ("members".equals(mode)) membersView();
         else if ("settings".equals(mode)) settingsView();
-        else {
-            groupView();
-            if (admin()) {
-                LinearLayout footer = column();
-                footer.setPadding(dp(14), 0, dp(14), dp(10));
-                footer.setBackgroundColor(getColor(R.color.surface_primary));
-                button(footer, "그룹 수행평가 등록", true, () -> {
-                    if (!admin()) return;
-                    clearDraft();
-                    due = selectedDay;
-                    taskId = GroupStore.newId();
-                    mode = "form";
-                    render();
-                });
-                screen.addView(footer);
-            }
-        }
+        else groupView();
     }
 
     private void tab(LinearLayout tabs, String title, String destination) {
@@ -386,9 +388,8 @@ public class GroupActivity extends Activity {
         tab.setGravity(Gravity.CENTER);
         tab.setSelected(selectedTab);
         tab.setFocusable(true);
-        tab.setTextColor(getColor(selectedTab ? R.color.planner_accent : R.color.text_secondary));
-        if (selectedTab) tab.setBackground(background(R.color.planner_subtle, 16));
-        else tab.setBackground(background(R.color.app_background,16));
+        tab.setTextColor(getColor(selectedTab ? R.color.surface_primary : R.color.text_secondary));
+        tab.setBackground(background(selectedTab ? R.color.planner_accent : R.color.surface_primary, 16));
         PlannerUi.feedback(tab);
         tab.setOnClickListener(v -> {
             if (!op.busy && !selectedTab) { mode = destination; render(); }
@@ -398,30 +399,53 @@ public class GroupActivity extends Activity {
 
     private void groupList() {
         boolean guest = GroupStore.guest();
-        LinearLayout actions = row();
-        if (!guest) actions.addView(action("그룹 만들기", true, () -> {
-            creationId = GroupStore.newId(); groupName = ""; mode = "create"; render();
-        }), weight());
-        LinearLayout.LayoutParams right = weight();
-        right.leftMargin = guest ? 0 : dp(8);
-        actions.addView(action("초대 코드로 참여", guest, () -> { stopWatching(); mode = "join"; code = ""; render(); }), right);
+        boolean stack = getResources().getConfiguration().fontScale > 1.25f;
+        LinearLayout actions = stack ? column() : row();
+        actions.setPadding(0,dp(8),0,dp(8));
+        actions.addView(action("초대 코드로 참여", true, () -> {
+            stopWatching(); mode = "join"; code = ""; render();
+        }), stack ? new LinearLayout.LayoutParams(-1,-2) : weight());
+        if (!guest) {
+            LinearLayout.LayoutParams spacing = stack ? new LinearLayout.LayoutParams(-1,-2) : weight();
+            if (stack) spacing.topMargin = dp(8); else spacing.leftMargin = dp(8);
+            actions.addView(action("그룹 만들기", false, () -> {
+                stopWatching(); creationId = GroupStore.newId(); groupName = ""; mode = "create"; render();
+            }), spacing);
+        }
         body.addView(actions);
-        if (!groups.isEmpty()) text(body, "참여 중인 그룹  " + groups.size(), 16, true).setPadding(dp(2),dp(22),0,dp(4));
+        if (!groups.isEmpty()) text(body, "참여 중인 그룹  " + groups.size(), 16, true).setPadding(dp(2),dp(16),0,dp(4));
         if (!status.isEmpty()) button(body, "새로고침", false, this::watch);
-        if (groups.isEmpty() && status.isEmpty()) note(body, "아직 참여한 그룹이 없어요.");
+        if (groups.isEmpty() && status.isEmpty()) {
+            LinearLayout empty = card(body);
+            text(empty,"아직 참여한 그룹이 없어요.",16,true);
+            note(empty,"그룹장에게 받은 5자리 초대 코드를 입력해 보세요.");
+        }
         for (DocumentSnapshot g : groups) {
             LinearLayout card = card(body);
             LinearLayout line = row();
+            boolean owner = GroupStore.owner(g, uid);
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(R.drawable.ic_group_outline);
+            icon.setColorFilter(getColor(R.color.planner_accent));
+            icon.setPadding(dp(8),dp(8),dp(8),dp(8));
+            icon.setBackground(background(owner ? R.color.lavender : R.color.lavender_soft, 14));
+            if (!stack && getResources().getConfiguration().screenWidthDp >= 360)
+                line.addView(icon,dp(40),dp(40));
             LinearLayout copy = column();
-            text(copy, g.getString("name"), 16, true);
-            note(copy, (GroupStore.owner(g, uid) ? "관리자" : "멤버") + " · " + GroupStore.members(g).size() + "명");
+            copy.setPadding(icon.getParent() == null ? 0 : dp(12), 0, dp(8), 0);
+            TextView name = text(copy, g.getString("name"), 16, true);
+            name.setMaxLines(2);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            note(copy, (owner ? "관리자" : "멤버") + " · " + GroupStore.members(g).size() + "명");
             line.addView(copy, weight());
             Runnable open = () -> {
                 if (op.busy) return;
                 groupId = g.getId(); selected = null; mode = "group"; tasks.clear();
                 resetCalendar(); status = ""; render(); watch();
             };
-            line.addView(action("그룹 열기", false, open));
+            Button openButton = action("그룹 열기", false, open);
+            openButton.setContentDescription(g.getString("name") + " 그룹 열기");
+            if (stack) copy.addView(openButton); else line.addView(openButton);
             card.addView(line);
             card.setOnClickListener(v -> open.run());
             card.setFocusable(true);
@@ -443,8 +467,7 @@ public class GroupActivity extends Activity {
     }
     private void joinForm() {
         boolean guest = GroupStore.guest();
-        text(body, "초대 코드로 참여", 22, true);
-        note(body, "영문 대소문자는 구분하지 않아요. 초대 코드는 그룹장이 바꿀 때까지 유효해요.");
+        note(body, "영문과 숫자 5자리를 입력하세요. 대소문자는 구분하지 않아요.");
         if (guest) {
             nicknameInput = input(body, "닉네임", nickname, false);
             nicknameInput.setSingleLine(true);
@@ -497,7 +520,7 @@ public class GroupActivity extends Activity {
             if (allDates || (dayOnly ? key == dayKey : key / 100 == dayKey / 100)) visible.add(task);
         }
         body.addView(new GroupCalendar(this, selectedDay, counts, pending, (date, filterDay) -> {
-            selectedDay = date; dayOnly = filterDay; allDates = false; render();
+            selectedDay = date; dayOnly = filterDay; allDates = false; renderKeepingScroll();
         }));
         LinearLayout tools = row();
         tools.setPadding(0, dp(8), 0, 0);
@@ -510,11 +533,21 @@ public class GroupActivity extends Activity {
             dayOnly = false; allDates = !allDates; render();
         }));
         body.addView(tools);
+        if (admin()) {
+            button(body, "그룹 수행평가 등록", true, () -> {
+                if (!admin()) return;
+                clearDraft();
+                due = selectedDay;
+                taskId = GroupStore.newId();
+                mode = "form";
+                render();
+            });
+        }
         HolidayInfo holiday = HolidayInfo.forDay(day);
         if (dayOnly && holiday != null) note(body, holiday.shortName);
         if (!status.isEmpty()) button(body, "새로고침", false, this::watch);
         else if (!tasksReady) note(body, "일정을 불러오는 중이에요.");
-        else if (visible.isEmpty()) note(card(body), admin() ? "아직 일정이 없어요. 아래에서 수행평가를 등록해 보세요." : "아직 일정이 없어요. 관리자가 등록하면 여기에 표시돼요.");
+        else if (visible.isEmpty()) note(card(body), admin() ? "이 기간에는 등록된 일정이 없어요." : "아직 일정이 없어요. 관리자가 등록하면 여기에 표시돼요.");
         if (!visible.isEmpty()) note(body, "체크하면 이 기기에서 나에게만 제출 완료로 표시돼요.");
         for (DocumentSnapshot task : visible) {
             LinearLayout item = card(body);
@@ -557,7 +590,7 @@ public class GroupActivity extends Activity {
         long time = number(task, "dueMillis");
         boolean closed = Boolean.TRUE.equals(task.getBoolean("complete"));
         boolean late = !mine && !closed && time < GroupCalendar.day(System.currentTimeMillis()).getTimeInMillis();
-        badge.setText(mine ? "제출 완료" : closed ? "그룹 마감" : remaining(time));
+        badge.setText(mine ? "제출 완료" : closed ? "일정 종료" : remaining(time));
         badge.setBackground(background(mine ? R.color.completed : late ? R.color.danger_soft : R.color.lavender_soft, 14));
         badge.setTextColor(getColor(mine ? R.color.planner_done : late ? R.color.danger : R.color.planner_accent));
     }
@@ -578,7 +611,7 @@ public class GroupActivity extends Activity {
         panel.setBackground(background(R.color.surface_primary, 22));
         text(panel, task.getString("title"), 19, true);
         note(panel, date(time) + " · " + task.getString("period"));
-        text(panel, task.getString("subject") + " · " + (done ? "그룹 마감" : remaining(time)), 14, true);
+        text(panel, task.getString("subject") + " · " + (done ? "일정 종료" : remaining(time)), 14, true);
         String details = task.getString("detail");
         if (details != null && !details.isEmpty()) text(panel, details, 15, false);
         ScrollView scroll = new ScrollView(this);
@@ -588,7 +621,7 @@ public class GroupActivity extends Activity {
         dialog.setContentView(scroll);
         final String group = groupId, id = task.getId(), user = uid;
         boolean mine = GroupProgress.done(this, user, group, id);
-        note(panel, "내 제출 표시는 이 기기에만 저장돼요. 완료한 과제는 마감 알림을 받지 않아요.");
+        note(panel, "내 제출 표시는 이 기기에만 저장돼요. 완료한 과제는 알림을 받지 않아요.");
         button(panel, mine ? "내 제출 취소" : "내 제출 완료", true, () -> {
             dialog.dismiss();
             if (changeProgress(user, group, task, !mine)) {
@@ -596,13 +629,13 @@ public class GroupActivity extends Activity {
             }
         });
         if (admin()) {
-            button(panel, done ? "그룹 일정 마감 취소" : "그룹 일정 마감", false, () -> {
+            button(panel, done ? "그룹 일정 다시 열기" : "그룹 일정 종료", false, () -> {
                 dialog.dismiss();
-                new AlertDialog.Builder(this).setTitle(done ? "그룹 일정 마감을 취소할까요?" : "그룹 일정을 마감할까요?")
-                    .setMessage(done ? "멤버별 설정에 따라 마감 알림이 다시 적용돼요. 개인 제출 표시는 유지돼요." : "반 전체의 이 과제 알림이 멈춰요. 개인 제출 표시는 유지돼요.")
+                new AlertDialog.Builder(this).setTitle(done ? "그룹 일정을 다시 열까요?" : "그룹 일정을 종료할까요?")
+                    .setMessage(done ? "멤버별 설정에 따라 알림을 다시 보내요. 개인 제출 표시는 유지돼요." : "반 전체의 이 과제 알림이 멈춰요. 개인 제출 표시는 유지돼요.")
                     .setNegativeButton("취소", null).setPositiveButton("변경", (d, w) -> {
                         if (!active || !admin() || !group.equals(groupId) || !tasks.contains(task)) return;
-                        submit("group", "그룹 마감 상태를 변경했어요.", () ->
+                        submit("group", "그룹 일정 상태를 변경했어요.", () ->
                             GroupStore.closeTask(group, id, !done, user, GroupStore.version(task)));
                     }).show();
             });
@@ -651,7 +684,7 @@ public class GroupActivity extends Activity {
         conflictPanel = column();
         body.addView(conflictPanel);
         titleInput = input(body, "과제명", title, false);
-        button(body, "마감일 · " + date(due), false, () -> {
+        button(body, "날짜 · " + date(due), false, () -> {
             remember(); Calendar c = Calendar.getInstance(); c.setTimeInMillis(due);
             new DatePickerDialog(this, (v, y, m, d) -> {
                 c.clear(); c.set(y, m, d); due = c.getTimeInMillis(); render();
@@ -694,11 +727,16 @@ public class GroupActivity extends Activity {
             boolean leader = member.equals(leaderId);
             String name = names.containsKey(member) ? names.get(member) : "멤버";
             LinearLayout line = row();
-            line.setMinimumHeight(dp(54));
+            line.setMinimumHeight(dp(60));
+            LinearLayout copy = column();
             TextView display = label(name + (member.equals(uid) ? " (나)" : ""), 15, true);
             display.setPadding(0, dp(6), dp(6), dp(6));
-            line.addView(display, weight());
-            line.addView(badge(leader ? "관리자" : "멤버"));
+            copy.addView(display);
+            line.addView(copy, weight());
+            TextView role = badge(leader ? "관리자" : "멤버");
+            if (getResources().getConfiguration().screenWidthDp < 360 ||
+                    getResources().getConfiguration().fontScale > 1.2f) copy.addView(role);
+            else line.addView(role);
             if (admin() && !leader) {
                 Button remove = action("내보내기", false, () ->
                     confirmRemoval(member, name + " 님을 내보낼까요?", "내보낸 멤버는 같은 코드로 다시 참여할 수 없어요.", false));
@@ -766,9 +804,11 @@ public class GroupActivity extends Activity {
             note(info, "로그아웃하거나 앱을 삭제하면 게스트 계정을 복구할 수 없어요.");
             button(info, "회원으로 전환", false, () -> startActivity(new Intent(this, AuthActivity.class)));
         } else {
-            button(info, "초대 코드", false, this::showInvite);
-            note(info, "5자리 코드는 자동으로 만료되지 않아요. 초대할 사람에게만 알려 주세요.");
-            if (admin()) button(info, "초대 코드 변경", false, () -> {
+            LinearLayout invites = card(body);
+            text(invites, "멤버 초대", 16, true);
+            note(invites, "코드는 만료되지 않아요. 초대할 사람에게만 알려 주세요.");
+            button(invites, "초대 코드", true, this::showInvite);
+            if (admin()) button(invites, "초대 코드 변경", false, () -> {
                 String target = groupId;
                 new AlertDialog.Builder(this).setTitle("새 초대 코드를 만들까요?")
                     .setMessage("이전 5자리 코드는 사용할 수 없게 돼요. 참여 중인 멤버는 그대로예요.")
@@ -779,8 +819,7 @@ public class GroupActivity extends Activity {
         }
         boolean alerts = ReminderScheduler.prefs(this).getBoolean(ReminderScheduler.ENABLED, false)
             && ReminderScheduler.allowed(this);
-        note(info, alerts ? "그룹 알림 켜짐 · 새 일정과 마감일을 알려드려요."
-            : "새 일정과 마감 알림을 받으려면 홈 하단 ‘알림’에서 알림을 켜 주세요.");
+        note(info, alerts ? "그룹 알림 켜짐" : "그룹 알림 꺼짐 · 하단 ‘알림’에서 설정하세요.");
         LinearLayout profile = card(body);
         text(profile, "내 표시 이름", 15, true);
         note(profile, GroupStore.names(selected).get(uid));
@@ -789,6 +828,8 @@ public class GroupActivity extends Activity {
             Button leave = button(body, "그룹 탈퇴", false, () ->
                 confirmRemoval(uid, "그룹에서 탈퇴할까요?", "그룹 일정은 더 이상 볼 수 없어요. 개인 수행평가는 그대로 유지돼요.", true));
             leave.setTextColor(getColor(R.color.danger));
+            leave.setBackground(background(R.color.danger_soft,16));
+            PlannerUi.feedback(leave);
         }
     }
 
@@ -819,15 +860,41 @@ public class GroupActivity extends Activity {
             }).show();
     }
     @Override public void onBackPressed() { back(); }
-    private void back() {
+    private void navigate(int target) {
+        if (target == PlannerNavigation.GROUP && "list".equals(mode)) {
+            ((ScrollView)body.getParent()).smoothScrollTo(0,0);
+            return;
+        }
+        confirmLeaving(() -> {
+            if (target == PlannerNavigation.ACCOUNT) {
+                if ("create".equals(mode) || "join".equals(mode) || "form".equals(mode)) goBack();
+                PlannerNavigation.openScreen(this,target);
+                return;
+            }
+            if (target == PlannerNavigation.GROUP) {
+                waiting = false;
+                clearDraft();
+                code = nickname = groupId = status = "";
+                mode = "list";
+                selected = null;
+                tasks.clear();
+                render();
+                watch();
+            } else PlannerNavigation.openScreen(this,target);
+        });
+    }
+
+    private void back() { confirmLeaving(this::goBack); }
+
+    private void confirmLeaving(Runnable leave) {
         remember();
         boolean dirty = "form".equals(mode) || ("create".equals(mode) && !groupName.trim().isEmpty())
             || ("join".equals(mode) && (!code.trim().isEmpty() || !nickname.trim().isEmpty()));
         if (dirty || (waiting && op.busy)) {
             new AlertDialog.Builder(this).setTitle(op.busy ? "화면을 나갈까요?" : "작성을 그만둘까요?")
                 .setMessage(op.busy ? "진행 중인 요청은 취소되지 않아요. 돌아와서 결과를 확인해 주세요." : "저장하지 않은 입력은 사라져요.")
-                .setNegativeButton("계속 작성", null).setPositiveButton("나가기", (d,w) -> goBack()).show();
-        } else goBack();
+                .setNegativeButton("계속 작성", null).setPositiveButton("나가기", (d,w) -> leave.run()).show();
+        } else leave.run();
     }
     private void goBack() {
         waiting = false; // Leaving the view does not cancel the request or navigate back on completion.
@@ -853,10 +920,10 @@ public class GroupActivity extends Activity {
     private LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, -2, 1); }
     private LinearLayout card(LinearLayout parent) {
         LinearLayout c = column();
-        c.setPadding(dp(14), dp(8), dp(14), dp(8));
-        c.setBackground(background(R.color.surface_primary, 18));
+        c.setPadding(dp(16), dp(12), dp(16), dp(12));
+        c.setBackground(background(R.color.surface_primary, 22));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(8);
+        params.topMargin = dp(12);
         parent.addView(c, params);
         return c;
     }
@@ -931,6 +998,6 @@ public class GroupActivity extends Activity {
         Calendar now=Calendar.getInstance(), end=Calendar.getInstance(); end.setTimeInMillis(time);
         for (Calendar c : new Calendar[]{now,end}) { c.set(Calendar.HOUR_OF_DAY,12); c.set(Calendar.MINUTE,0); c.set(Calendar.SECOND,0); c.set(Calendar.MILLISECOND,0); }
         long days = Math.round((end.getTimeInMillis()-now.getTimeInMillis())/86400000.0);
-        return days == 0 ? "오늘 마감" : days > 0 ? "D-"+days : "기한 지남";
+        return days == 0 ? "오늘" : days > 0 ? "D-"+days : "날짜 지남";
     }
 }

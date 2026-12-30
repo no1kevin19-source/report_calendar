@@ -72,7 +72,14 @@ public class ProfileUiTest {
             assertFalse(auth.getCurrentUser().isEmailVerified());
             for(int i=0;i<100 && AuthController.get(context).state.busy;i++) Thread.sleep(100);
             assertFalse(AuthController.get(context).state.busy);
-            screen.onActivity(a->tap(a,"편집 취소"));
+            screen.onActivity(a -> {
+                View root = a.getWindow().getDecorView();
+                assertNotNull(find(root,"테스트 사용자"));
+                assertNotNull(find(root,"프로필 편집"));
+                assertNull(find(root,"프로필 저장"));
+                assertTrue(find(root,"홈").isShown());
+                assertTrue(find(root,"내 정보").isSelected());
+            });
             InstrumentationRegistry.getInstrumentation().waitForIdleSync();
             Thread.sleep(300);
             screen.onActivity(a->capture(a,"qa-mypage-saved"));

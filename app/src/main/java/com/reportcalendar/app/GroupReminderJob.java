@@ -153,7 +153,7 @@ public final class GroupReminderJob extends JobService {
         scheduleDue(c, next == Long.MAX_VALUE ? 0 : next);
         if (!remaining.isEmpty() || groups.isEmpty()) c.getSystemService(NotificationManager.class).cancel(NOTICE);
         if (!lines.isEmpty()) {
-            String title = deadlines == 0 ? "새 그룹 일정" : deadlines == lines.size() ? "그룹 마감 알림" : "그룹 일정 알림";
+            String title = deadlines == 0 ? "새 그룹 일정" : deadlines == lines.size() ? "그룹 수행평가 알림" : "그룹 일정 알림";
             Intent open = new Intent(c, GroupActivity.class).putExtra("noticeMember", uid);
             if (targets.size() == 1) open.putExtra("noticeGroup", targets.iterator().next());
             if (!ReminderScheduler.post(c, NOTICE, title + " " + lines.size() + "개", lines, open)) return;

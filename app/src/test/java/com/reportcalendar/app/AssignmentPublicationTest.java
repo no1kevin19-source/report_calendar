@@ -5,10 +5,10 @@ import java.util.*;
 import static org.junit.Assert.*;
 
 public class AssignmentPublicationTest {
-    @Test public void publicPayloadContainsOnlyWhitelistedFields() {
+    @Test public void groupPayloadContainsOnlyWhitelistedFields() {
         Map<String, Object> data = AssignmentPublication.fields("id", "owner", "과제", "과학", "1교시", "내용", 1L, false);
         assertEquals(new HashSet<>(Arrays.asList("id", "ownerUid", "visibility", "title", "subject", "period", "detail", "dueMillis", "complete")), data.keySet());
-        assertEquals("public", data.get("visibility"));
+        assertEquals("group", data.get("visibility"));
         assertFalse(data.containsKey("photos"));
         assertFalse(data.containsKey("email"));
     }

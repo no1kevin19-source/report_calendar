@@ -21,7 +21,7 @@ final class ReminderScheduler {
     }
     static void channel(Context c) {
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "수행평가 마감 알림", NotificationManager.IMPORTANCE_DEFAULT);
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "수행평가 알림", NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("설정한 날짜와 시간에 미완료 수행평가를 알려드려요.");
             c.getSystemService(NotificationManager.class).createNotificationChannel(ch);
         }
@@ -59,7 +59,7 @@ final class ReminderScheduler {
     static String status(Context c, JSONObject task) {
         SharedPreferences p = prefs(c);
         if (task.optBoolean("complete")) return "완료한 과제는 알림을 보내지 않아요.";
-        if (!p.getBoolean(ENABLED,false)) return "마감 알림이 꺼져 있어요.";
+        if (!p.getBoolean(ENABLED,false)) return "수행평가 알림이 꺼져 있어요.";
         if (!allowed(c)) return "휴대폰에서 알림이 차단돼 있어요.";
         long target = at(task,p), next = p.getLong(PENDING,-1);
         String uid = PersonalCalendar.currentUid();
@@ -128,7 +128,7 @@ final class ReminderScheduler {
         if (!lines.isEmpty() && uid.equals(PersonalCalendar.currentUid())) {
             // Persist the receipt first; duplicate broadcasts must not alert twice.
             if (!p.edit().putLong(deliveredKey(uid), scheduled).remove(PENDING).commit()) return;
-            post(c, NOTICE_ID, "수행평가 마감 알림 " + lines.size() + "개", lines);
+            post(c, NOTICE_ID, "수행평가 알림 " + lines.size() + "개", lines);
         }
         reschedule(c);
     }

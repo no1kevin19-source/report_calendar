@@ -214,6 +214,7 @@ final class AuthController {
                 if (!state.accepts(id)) return;
                 if (!done.isSuccessful()) { finish(id, "이름이 저장됐는지 확인하지 못했어요.\n" + error(done.getException())); return; }
                 boolean avatarSaved = ProfilePhotos.save(context, expectedUid, photo);
+                state.profileSaved = avatarSaved;
                 String notice = avatarSaved ? " 사진은 이 휴대폰에 저장했어요." : " 사진을 저장하지 못했어요. 다시 선택해 주세요.";
                 if (!user.isEmailVerified()) {
                     finish(id, "이름을 저장했어요." + notice + " 내 정보 저장을 마치려면 이메일을 인증해 주세요."); return;
